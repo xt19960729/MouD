@@ -1,0 +1,13 @@
+{
+  "productName":"Tide", "version":"0.6.0", "identifier":"studio.tide.desktop",
+  "build":{"frontendDist":"../dist"},
+  "app":{
+    "withGlobalTauri":true,
+    "windows":[{"title":"Tide", "width":1220, "height":810, "center":true, "minWidth":820, "minHeight":600, "dragDropEnabled":false, "decorations":false, "backgroundColor":"#101215"}],
+    "security":{
+      "csp":"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self' blob:; connect-src ipc: http://ipc.localhost",
+      "capabilities":[{"identifier":"main-ui","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize"]}]
+    }
+  },
+  "bundle":{"active":false,"icon":["icons/icon.ico","icons/icon.png"]}
+}

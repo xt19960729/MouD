@@ -1,0 +1,30 @@
+{
+  "name": "tide-desktop",
+  "productName": "Tide",
+  "version": "0.6.0",
+  "description": "本机智能体对话工作台",
+  "private": true,
+  "scripts": {
+    "ui": "tsc --noEmit && vite build && node scripts/icon.mjs",
+    "build": "npm run ui && cargo build --release --manifest-path src-tauri/Cargo.toml && node scripts/pack.mjs",
+    "dev": "npm run ui && cargo run --manifest-path src-tauri/Cargo.toml",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@resvg/resvg-js": "^2.6.2",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "fflate": "0.8.2",
+    "lucide-react": "^0.577.0",
+    "pdfjs-dist": "5.4.624",
+    "react": "~19.3.1",
+    "react-dom": "~19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4"
+  },
+  "type": "module"
+}
