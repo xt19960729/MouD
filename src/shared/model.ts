@@ -19,9 +19,10 @@ export type Control =
   | {kind:'revision';target:string;limit:number}
 export type ContextMode = 'smart'|'economy'|'balanced'|'full'
 export const contextNames: Record<ContextMode,string> = {smart:'无损去重',economy:'精简',balanced:'均衡',full:'长文'}
-export type Delivery = {mode:ContextMode; chars:number; saved:number; history:number; sources:number[]; shortened:string[]; tokens:number|null}
+export type Delivery = {started?:number;mode:ContextMode; chars:number; saved:number; history:number; sources:number[]; shortened:string[]; tokens:number|null}
 export type NodeResult = {deliveries?:Delivery[]; decision:string;selected:string[];attempts:{text:string;feedback:string}[];revising:boolean;input_chars:number;status:'skipped'|'waiting'|'running'|'review'|'done'|'failed'|'stopped';text:string;error:string|null;started:number;elapsed:number;reused:boolean;instruction:string;original:string|null}
 export type Progress = {
+  usage?:number|null; model?:string|null; copied?:boolean
   started:number; elapsed:number; tokens:number|null; context:number|null
   events:{id:string; kind:'note'|'tool'; title:string; state:'running'|'done'|'failed'|'stopped'; detail:string}[]
   plan:{step:string;status:'pending'|'inProgress'|'completed'}[]
@@ -41,19 +42,50 @@ export function availableFlow(flow:Flow,roles:Role[]) {
   })
 }
 export type Snapshot = {id:string; name:string; stages:Step<Role>[]; context_mode?:ContextMode}
+export type Change={path:string;kind:'modified'|'added'|'deleted'|'unknown';restored:boolean}
+export type Review={key:string;message:number;time:number;partial:boolean;overlap:boolean;size:number;changes:Change[]}
+export type Preview={before:string|null;after:string|null;binary:boolean}
 export type Chat = {
+  reviews?:Review[]
+  queue?:{key:string;text:string;files:Attachment[]}[]
+  hold?:string|null
+  pinned?: boolean
   workflow?: Snapshot | null
   id: string; agent: Agent; cwd: string; title: string; updated: number; handoff?: boolean
   selection: Selection; session?: string; messages: Message[]
 }
 export type Access = 'read-only'|'workspace-write'
-export type Project = {path:string; name:string; access:Access}
+export type Project = {memory?:string;muted?:boolean;path:string; name:string; access:Access}
+export type ProjectFile = {name:string; folder:boolean; size:number; modified:number}
+export type ViewerTarget =
+  | {kind:'web';url:string}
+  | {kind:'file';project:string;relative:string}
+  | {kind:'html';text:string}
+export type ViewerInfo={kind:ViewerTarget['kind'];name:string;url:string}
+export type ViewerStatus={url:string;back:boolean;forward:boolean;loading:boolean}
+type Viewport={top:number;width:number;height:number}
+export type ViewerCommand=
+  | {op:'show';bounds:Viewport;url:string;scripts:boolean}
+  | {op:'bounds';bounds:Viewport}
+  | {op:'zoom';factor:number}
+  | {op:'hide'|'reload'|'back'|'forward'|'status'}
+export type FileView =
+  | {kind:'directory';entries:ProjectFile[];limited:boolean}
+  | {kind:'text';data:string;clipped:boolean}
+  | {kind:'image';data:string}
+  | {kind:'pdf';data:string}
+  | {kind:'unsupported'}
 export type Data = { flow:string|null; preferences: Partial<Record<Agent, Selection>>; cwd: string; agent: Agent; active: string | null; projects:Project[]; chats: Chat[] }
 export type State = Data & {
+  quiet?:boolean
   modes: Partial<Record<Agent,Mode>>
   file: string; restricted: boolean
   library: {roles:Role[];flows:Flow[]}; catalogs: Partial<Record<Agent,Catalog>>; tools: Tool[]; runs:Record<string,{status:string}>; maximized: boolean; warning?: string }
 export type Action =
+  | {type:'memory';path:string;text:string;muted:boolean;previous:string}
+  | {type:'quiet';quiet:boolean}
+  | {type:'rollback';path:string;key:string;index:number|null}
+  | {type:'queue';id:string;key:string;op:'remove'|'up'|'pause'|'resume'}
   | { type:'mode'; agent: Agent; mode: Mode }
   | { type:'studio' }
   | { type:'context'; id:string; mode:ContextMode }
@@ -63,17 +95,23 @@ export type Action =
   | { type:'decide'; id:string; turn:number; node:string; decision:'approve'|'cancel'; text?:string }
   | { type:'fork'; id:string; message:number; node:string; instruction:string }
   | { type:'retry'|'stop'|'popout'; id:string }
-  | { type: 'state' | 'pick' | 'scan' | 'minimize' | 'maximize' | 'close' }
+  | { type: 'state' | 'testnotice' | 'pick' | 'scan' | 'minimize' | 'maximize' | 'close' }
   | { type:'project'; path:string }
   | { type:'remove_project'; path:string; purge:boolean; expected:number }
   | { type:'access'; id:string|null; path:string; access:Access }
   | { type: 'new'; flow?:string; agent: Agent }
+  | { type:'pin'; id:string; pinned:boolean }
   | { type: 'open' | 'delete'; id: string }
   | { type: 'rename'; id: string; title: string }
   | { type: 'select'; id: string | null; agent: Agent; selection: Selection }
   | { type: 'switch'; id: string; agent: Agent }
-  | { type: 'send'; source:Exclude<Mode,'auto'>|null; context?:ContextMode; path:string; access:Access; flow?:string; files?:Upload[]; retry?:boolean; text: string; id: string | null; agent: Agent }
+  | { type: 'send'; queue?:boolean; source:Exclude<Mode,'auto'>|null; context?:ContextMode; path:string; access:Access; flow?:string; files?:Upload[]; retry?:boolean; text: string; id: string | null; agent: Agent }
 export type Bridge = {
+  viewer:(request:ViewerTarget)=>Promise<void>
+  viewerRead:()=>Promise<FileView>
+  viewerControl:(action:ViewerCommand)=>Promise<ViewerStatus>
+  previewChange:(project:string,key:string,index:number)=>Promise<Preview>
+  browse: (project:string,relative:string)=>Promise<FileView>
   exportText:(text:string,code:boolean)=>Promise<boolean>
   attachment:(id:string)=>Promise<string>
   references:()=>Promise<string[]>

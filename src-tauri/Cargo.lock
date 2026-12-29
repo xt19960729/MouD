@@ -3018,10 +3018,11 @@ dependencies = [
 
 [[package]]
 name = "tide"
-version = "0.8.18"
+version = "0.9.1"
 dependencies = [
  "base64 0.23.1",
  "dunce",
+ "percent-encoding",
  "rfd",
  "serde",
  "serde_json",
@@ -3030,6 +3031,7 @@ dependencies = [
  "toml",
  "uuid",
  "windows-sys 0.61.2",
+ "wry",
  "yaml_serde",
 ]
 

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Delivery {
+    pub started: u64,
     pub mode: ContextMode,
     pub chars: usize,
     pub saved: usize,

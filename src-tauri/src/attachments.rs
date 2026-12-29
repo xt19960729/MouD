@@ -69,6 +69,12 @@ impl Drop for Batch {
     }
 }
 impl Batch {
+    pub fn queued(files: Vec<File>) -> Self {
+        Self {
+            files,
+            staged: vec![],
+        }
+    }
     pub fn commit(mut self) -> Vec<File> {
         self.staged.clear();
         std::mem::take(&mut self.files)
@@ -191,8 +197,12 @@ impl Desktop {
             .chats
             .iter()
             .chain(&self.data.archived_chats)
-            .flat_map(|c| &c.messages)
-            .flat_map(|m| &m.files)
+            .flat_map(|c| {
+                c.messages
+                    .iter()
+                    .flat_map(|m| &m.files)
+                    .chain(c.queue.iter().flat_map(|q| &q.files))
+            })
             .map(|f| &f.id)
             .collect::<std::collections::HashSet<_>>();
         for f in files {

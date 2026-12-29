@@ -176,13 +176,12 @@ fn import_history(source: &Path, dest: &Path) -> io::Result<Option<String>> {
         let from = original.with_extension("attachments");
         let to = stage.join(HISTORY).with_extension("attachments");
         let mut missing = false;
-        for file in data
-            .chats
-            .iter()
-            .chain(&data.archived_chats)
-            .flat_map(|c| &c.messages)
-            .flat_map(|m| &m.files)
-        {
+        for file in data.chats.iter().chain(&data.archived_chats).flat_map(|c| {
+            c.messages
+                .iter()
+                .flat_map(|m| &m.files)
+                .chain(c.queue.iter().flat_map(|q| &q.files))
+        }) {
             let Ok(content) = file.bytes(&from) else {
                 missing = true;
                 continue;

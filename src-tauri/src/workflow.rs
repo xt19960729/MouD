@@ -342,7 +342,7 @@ fn compact_context(text: &str, limit: usize) -> String {
     let ending = chars.iter().skip(chars.len() - tail).collect::<String>();
     format!("{beginning}{marker}{ending}")
 }
-fn awaiting_review(m: &Message) -> bool {
+pub(crate) fn awaiting_review(m: &Message) -> bool {
     !m.pending && m.error.is_none() && m.nodes.iter().any(|n| n.status == Status::Review)
 }
 
@@ -444,6 +444,8 @@ impl Desktop {
         let flow = chat.workflow.as_ref().ok_or("不是编排记录。")?;
         let access = self.access_for(&chat.cwd)?;
         let (input, mut delivery) = flow.prompt(index, &chat.messages, access)?;
+        let input = self.with_memory(&chat.cwd, input);
+        delivery.started = now();
         let role = &flow.stages[index].role;
         let tool = self
             .tools
@@ -580,6 +582,7 @@ impl Desktop {
         let c = self.running_chat(&id).unwrap();
         c.workflow = Some(snapshot);
         c.messages.last_mut().unwrap().nodes = vec![NodeResult::default(); count];
+        self.prepare_flow_scan(&id);
         Ok(self.schedule(&id))
     }
     pub fn set_context(&mut self, id: &str, mode: ContextMode) -> Result<(), String> {
@@ -612,6 +615,7 @@ impl Desktop {
         m.error = None;
         let id = c.id.clone();
         self.start_run(&id, None);
+        self.prepare_flow_scan(&id);
         self.schedule(&id)
     }
     pub fn decide(
@@ -648,6 +652,7 @@ impl Desktop {
                     }
                 }
                 m.error = Some("已在人工确认时结束本轮。".into());
+                c.pause("上轮已取消");
                 self.save();
                 Ok(vec![])
             }
@@ -713,6 +718,13 @@ impl Desktop {
         let mut fork = source.clone();
         fork.messages.truncate(message + 1);
         fork.id = uuid::Uuid::new_v4().to_string();
+        fork.pinned = false;
+        fork.queue.clear();
+        fork.hold = None;
+        fork.reviews.clear();
+        for m in &mut fork.messages {
+            m.progress.copied = true;
+        }
         fork.title = format!("分支 · {} · {}", stages[target].role.name, source.title)
             .chars()
             .take(80)
@@ -1567,6 +1579,43 @@ mod tests {
         finish(&mut d, join, "ok");
         assert!(d.retry(&id).is_err());
         clean(path);
+    }
+    #[test]
+    fn workflow_queue_waits_for_review_and_injects_project_memory() {
+        let (mut d, path) = setup();
+        mock(&mut d, &path);
+        d.data.library.flows[0].steps[2].review = true;
+        d.data.projects[0].memory = "只使用本地假数据".into();
+        let mut jobs = d.launch("example", "first").unwrap();
+        let id = d.data.active.clone().unwrap();
+        let context = d.data.chats[0].workflow.as_ref().unwrap().context_mode;
+        let turn = d.data.chats[0].messages[1].progress.started;
+        assert!(jobs.iter().all(|j| j.input.contains("只使用本地假数据")));
+        d.enqueue(
+            &id,
+            "second".into(),
+            Batch::default(),
+            crate::Access::ReadOnly,
+            None,
+            Some(context),
+        )
+        .unwrap();
+        finish(&mut d, jobs.pop().unwrap(), "one");
+        let mut join = finish(&mut d, jobs.pop().unwrap(), "two");
+        assert!(join[0].input.contains("只使用本地假数据"));
+        finish(&mut d, join.pop().unwrap(), "ok");
+        assert!(d.advance(&id, false).is_err());
+        let node = d.data.library.flows[0].steps[2].id.clone();
+        d.decide(&id, turn, &node, Decision::Approve, None).unwrap();
+        let mut second = d.advance(&id, false).unwrap();
+        assert_eq!(second.len(), 2);
+        assert!(d.data.chats[0].queue.is_empty());
+        assert_eq!(d.data.chats[0].messages[2].text, "second");
+        finish(&mut d, second.pop().unwrap(), "one");
+        let mut join = finish(&mut d, second.pop().unwrap(), "two");
+        finish(&mut d, join.pop().unwrap(), "ok");
+        let _ = fs::remove_file(path.with_extension("js"));
+        let _ = fs::remove_file(path);
     }
     #[test]
     fn review_round_trip_and_final_approval() {

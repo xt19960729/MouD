@@ -17,6 +17,10 @@ use std::{
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Progress {
+    pub copied: bool,
+    pub model: Option<String>,
+    pub usage: Option<u64>,
+    pub cumulative: Option<u64>,
     pub started: u64,
     pub elapsed: u64,
     pub events: Vec<Activity>,
@@ -159,6 +163,7 @@ fn tool_info(item: &Value) -> Option<(&'static str, String)> {
 }
 #[derive(Default)]
 struct Stream {
+    resumed: bool,
     turn: Turn,
     turn_id: String,
     parts: Vec<Part>,
@@ -299,6 +304,14 @@ impl Stream {
                 let usage = &p["tokenUsage"];
                 self.turn.progress.tokens = usage["last"]["totalTokens"].as_u64();
                 if let Some(total) = usage["total"]["totalTokens"].as_u64().filter(|n| *n > 0) {
+                    let p = &mut self.turn.progress;
+                    // A resumed thread's cumulative total includes previous turns.
+                    p.usage = match p.cumulative {
+                        None if !self.resumed => Some(total),
+                        Some(old) if old <= total => p.usage.map(|v| v.saturating_add(total - old)),
+                        _ => p.tokens.filter(|v| *v > 0),
+                    };
+                    p.cumulative = Some(total);
                     self.turn.reported_tokens = Some(total);
                 }
                 self.turn.progress.context = usage["modelContextWindow"].as_u64();
@@ -345,7 +358,10 @@ fn exchange(
     req: Request,
     mut update: impl FnMut(&Turn) -> bool,
 ) -> Result<(), String> {
-    let mut stream = Stream::default();
+    let mut stream = Stream {
+        resumed: req.session.is_some(),
+        ..Default::default()
+    };
     let mut waiting = 1;
     let mut since = Instant::now();
     let mut painted = Instant::now();

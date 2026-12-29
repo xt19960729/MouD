@@ -10,6 +10,26 @@ const progress={started:100,elapsed:3200,tokens:42,context:4096,
   plan:[{step:'检查目录',status:'inProgress'}]}
 const pending={role:'assistant',text:'',pending:true,progress,nodes:[]}
 
+test('search resolves matches to messages, file names and workflow stages without losing project scope',async()=>{
+  const vite=await createServer({server:{middlewareMode:true,hmr:false,watch:null},optimizeDeps:{noDiscovery:true}})
+  try{
+    const {searchChats}=await vite.ssrLoadModule('/ChatSearch.tsx')
+    const messages=[
+      {role:'user',files:[{name:'合同.PDF'}],text:'版本 ABC',nodes:[]},
+      {...pending,text:'最终 ABC',nodes:[{text:'验收 ABC'},{text:'最终 ABC'}]}
+    ]
+    const chat={agent:'codex',cwd:'D:/Demo',title:'测试标题',id:'a',messages,workflow:{name:'评审组',stages:[{role:{name:'复核'}}]}}
+    const data=[chat,{...chat,id:'b',cwd:'D:/demo2'}]
+    const search=(query,limit=20)=>searchChats(data,query,'d:/demo',limit)
+    assert.deepEqual(search('abc').map(h=>h.label),['答复','复核','提问'])
+    assert.deepEqual(search('验收')[0].target,{id:'a',message:1,node:0})
+    assert.equal(search('pdf')[0].target.message,0)
+    for(const q of ['标题','评审组','Codex','D:/',''])assert.equal(search(q).length,1)
+    assert.equal(search('abc',1).length,1)
+    assert.equal(searchChats(data,'验收','',20).length,2)
+  }finally{await vite.close()}
+})
+
 test('workflow cost view sums retries, excludes reused jobs and distinguishes omitted content from savings',async()=>{
   const vite=await createServer({server:{middlewareMode:true,hmr:false,watch:null},optimizeDeps:{noDiscovery:true}})
   try {
@@ -34,7 +54,7 @@ test('reply patches only the current turn; stopped and stale updates are ignored
   globalThis.window={__TAURI__:{
     event:{async listen(name,fn){events.set(name,fn);return ()=>events.delete(name)}},
     core:{async invoke(name,{action}){
-      assert.equal(action.type,'state');assert.equal(events.size,2)
+      assert.equal(action.type,'state');assert.deepEqual([...events.keys()].sort(),['notice-open','reply','state'])
       events.get('state')({payload:state})
     }}
   }}
@@ -179,4 +199,40 @@ test('runtime controls reflect the selected source, missing installs and agent l
     assert.match(settings,/desktop.exe/)
     assert.match(settings,/disabled="" aria-pressed="true"/)
   } finally { await vite.close() }
+})
+
+test('usage separates projects, models and roles; copies, local merges and missing reports',async()=>{
+  const vite=await createServer({server:{middlewareMode:true,hmr:false,watch:null},optimizeDeps:{noDiscovery:true}})
+  try{
+    const {usage,lineDiff}=await vite.ssrLoadModule('/activityStats.ts')
+    const msg=(data)=>({role:'assistant',nodes:[],progress:{started:20,...data}})
+    const role={name:'设计',agent:'dsh',selection:{model:'demo'}}
+    const chats=[
+      {cwd:'C:/One',agent:'codex',messages:[msg({model:'old',usage:18}),msg({model:'other',tokens:200}),msg({copied:true,usage:999})]},
+      {cwd:'C:/Two',agent:'codex',workflow:{stages:[{role},{role,control:{kind:'merge'}},{role}]},messages:[
+        {...msg({}),nodes:[{deliveries:[{tokens:6,started:35},{tokens:9,started:60}]},{deliveries:[{tokens:120}]},{reused:true,deliveries:[{tokens:300}]}]}
+      ]}
+    ]
+    assert.deepEqual(usage(chats,'project',0),[{name:'C:/One',tokens:18,calls:2,missing:1},{name:'C:/Two',tokens:15,calls:2,missing:0}])
+    assert.deepEqual(usage(chats,'model',40),[{name:'DSH · demo',tokens:9,calls:1,missing:0}])
+    assert.deepEqual(usage(chats,'role',0,'c:/two'),[{name:'设计',tokens:15,calls:2,missing:0}])
+    assert.deepEqual(lineDiff('a\nb\nc\nd','a\nB\nc\nD').result.map(r=>r.kind),[' ','-','+',' ','-','+'])
+    assert.equal(lineDiff(null,'x').result[0].kind,'+')
+    assert.equal(lineDiff('x',null).result[0].kind,'-')
+    assert.equal(lineDiff('x\n'.repeat(3000),'y\n'.repeat(3000)).clipped,true)
+  } finally{await vite.close()}
+})
+
+test('preview targets stay scoped to the chat project and the web address bar refuses non-web schemes',async()=>{
+  const {linkTarget,webAddress}=await import('../src/renderer/previewLinks.ts')
+  const project='D:\\测试 project'
+  const file={kind:'file',project,relative:'src/页面 1.html'}
+  assert.deepEqual(linkTarget('src/页面%201.html',project),file)
+  assert.deepEqual(linkTarget('file:///D:/测试%20project/src/页面%201.html#L12',project),file)
+  assert.deepEqual(linkTarget('D:\\测试 project\\src\\页面 1.html:10:5',project),file)
+  assert.deepEqual(linkTarget('https://example.org/a',project),{kind:'web',url:'https://example.org/a'})
+  assert.equal(webAddress('localhost:5173'),'http://localhost:5173/')
+  assert.equal(webAddress('example.org'),'https://example.org/')
+  for(const path of ['../secret','D:/outside/a.md','%2e%2e/private','//server/share','javascript:alert(1)','https://tauri.localhost/a'])assert.equal(linkTarget(path,project),undefined)
+  for(const address of ['data:text/html,hi','javascript:alert(1)','https://ipc.localhost','ftp://example.org','file:///D:/test.txt','https://u:p@example.org'])assert.equal(webAddress(address),undefined)
 })

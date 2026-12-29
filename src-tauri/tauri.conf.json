@@ -1,5 +1,5 @@
 {
-  "productName":"Tide", "version":"0.8.18", "identifier":"studio.tide.desktop",
+  "productName":"Tide", "version":"0.9.1", "identifier":"studio.tide.desktop",
   "build":{"frontendDist":"../dist"},
   "app":{
     "withGlobalTauri":true,

@@ -28,6 +28,14 @@ pub struct Message {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Chat {
+    #[serde(default)]
+    pub queue: Vec<crate::tasks::Queued>,
+    #[serde(default)]
+    pub hold: Option<String>,
+    #[serde(default)]
+    pub reviews: Vec<crate::review::Review>,
+    #[serde(default)]
+    pub pinned: bool,
     pub id: String,
     pub cwd: PathBuf,
     pub title: String,
@@ -46,11 +54,15 @@ pub struct Chat {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Project {
     #[serde(default)]
+    pub memory: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
     pub access: Access,
     pub path: PathBuf,
     pub name: String,
 }
-fn same_project(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_project(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
@@ -110,6 +122,8 @@ impl Project {
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         Self {
             path,
+            memory: String::new(),
+            muted: false,
             name,
             access: Access::default(),
         }
@@ -117,6 +131,8 @@ impl Project {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Data {
+    #[serde(default)]
+    pub quiet: bool,
     pub cwd: PathBuf,
     pub agent: Agent,
     pub active: Option<String>,
@@ -155,6 +171,10 @@ impl Data {
 }
 #[derive(Serialize, Clone, Default)]
 pub struct Run {
+    #[serde(skip)]
+    pub scan: Option<crate::review::Scan>,
+    #[serde(skip)]
+    pub settings: Selection,
     pub status: String,
     #[serde(skip)]
     pub generation: u64,
@@ -165,6 +185,8 @@ pub struct Run {
 }
 #[derive(Serialize, Clone)]
 pub struct Desktop {
+    #[serde(skip)]
+    pub completed: Vec<String>,
     #[serde(flatten)]
     pub data: Data,
     pub tools: Vec<Tool>,
@@ -193,6 +215,7 @@ impl Desktop {
             Data::parse_history(&fs::read(&file)?)?
         } else {
             Data {
+                quiet: false,
                 cwd: cwd.clone(),
                 agent: Agent::Codex,
                 active: None,
@@ -224,6 +247,7 @@ impl Desktop {
         workflow::migrate_library(&mut data.library);
         for c in data.chats.iter_mut().chain(&mut data.archived_chats) {
             workflow::migrate_chat(c);
+            c.pause("重启后请确认再继续");
             if let Some(m) = c.messages.last_mut().filter(|m| m.pending) {
                 m.pending = false;
                 m.progress.finish(now());
@@ -266,6 +290,7 @@ impl Desktop {
             revision: 0,
             studio_opened: false,
             runs: HashMap::new(),
+            completed: vec![],
             generation: 0,
             warning: None,
             maximized: false,
@@ -321,7 +346,7 @@ impl Desktop {
         }
         self.tools = tools;
     }
-    fn persist(&self, data: &Data) -> Result<(), String> {
+    pub(crate) fn persist(&self, data: &Data) -> Result<(), String> {
         #[derive(Serialize)]
         struct History<'a> {
             #[serde(flatten)]
@@ -350,6 +375,23 @@ impl Desktop {
     }
     pub fn save(&mut self) {
         self.warning = self.persist(&self.data).err();
+    }
+
+    pub fn pin_chat(&mut self, id: &str, pinned: bool) -> Result<(), String> {
+        let index = self
+            .data
+            .chats
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or("对话不存在。")?;
+        let previous = self.data.chats[index].pinned;
+        self.data.chats[index].pinned = pinned;
+        if let Err(error) = self.persist(&self.data) {
+            self.data.chats[index].pinned = previous;
+            return Err(error);
+        }
+        self.warning = None;
+        Ok(())
     }
 
     pub fn remove_project(
@@ -395,15 +437,21 @@ impl Desktop {
                 .unwrap_or_default();
         }
         let mut files = Vec::new();
+        let mut reviews = vec![];
         for chat in next.chats.extract_if(.., |c| same_project(&c.cwd, path)) {
             if purge {
                 files.extend(chat.messages.into_iter().flat_map(|m| m.files));
+                files.extend(chat.queue.into_iter().flat_map(|q| q.files));
+                reviews.extend(chat.reviews);
             } else {
                 next.archived_chats.push(chat);
             }
         }
         self.persist(&next)?;
         self.data = next;
+        for r in reviews {
+            r.discard(&self.file);
+        }
         self.warning = None;
         if !files.is_empty() {
             self.remove_files(files);
@@ -531,6 +579,10 @@ impl Desktop {
             d.chats.remove(i)
         } else {
             Chat {
+                pinned: false,
+                queue: vec![],
+                hold: None,
+                reviews: vec![],
                 id: uuid::Uuid::new_v4().to_string(),
                 cwd: d.cwd.clone(),
                 title: text
@@ -549,6 +601,7 @@ impl Desktop {
                 messages: vec![],
             }
         };
+        crate::tasks::remember(&mut d.projects, &chat.cwd, text);
         chat.messages.push(Message {
             nodes: vec![],
             progress: Default::default(),
@@ -635,7 +688,15 @@ impl Desktop {
         {
             chat.handoff = false;
         }
-        self.runs.remove(id);
+        if let Some(run) = self.runs.remove(id) {
+            if let Some(scan) = run.scan {
+                self.finish_scan(id, scan);
+            }
+            if !succeeded && let Some(c) = self.data.chats.iter_mut().find(|c| c.id == id) {
+                c.pause("上轮未完成");
+            }
+            self.completed.push(id.into());
+        }
         self.save();
     }
     pub fn stop(&mut self, id: &str) {
@@ -757,6 +818,7 @@ mod tests {
         assert!(d.remove_project(&project, false, 1).is_err());
         assert!(d.remove_project(&project, true, 1).is_err());
         d.finish(&id, None);
+        d.pin_chat(&id, true).unwrap();
         d.remove_project(&project, false, 1).unwrap();
         assert!(d.data.projects.is_empty() && d.data.chats.is_empty());
         assert!(d.data.active.is_none() && d.data.cwd.as_os_str().is_empty());
@@ -768,11 +830,14 @@ mod tests {
         reopened.choose_dir(&project);
         reopened.choose_dir(&project);
         reopened.save();
-        let restored = Desktop::load(file, project.clone()).unwrap();
+        let mut restored = Desktop::load(file.clone(), project.clone()).unwrap();
         assert_eq!(restored.data.projects.len(), 1);
         assert_eq!(restored.data.projects[0].access, Access::ReadOnly);
         assert_eq!(restored.data.chats.len(), 1);
         assert_eq!(restored.data.chats[0].id, id);
+        assert!(restored.data.chats[0].pinned);
+        restored.pin_chat(&id, false).unwrap();
+        assert!(!Desktop::load(file, project.clone()).unwrap().data.chats[0].pinned);
         assert_eq!(restored.data.chats[0].session.as_deref(), Some("restore"));
         assert!(restored.data.archived_chats.is_empty());
         assert_eq!(

@@ -5,6 +5,8 @@ import {readFileSync,readdirSync} from 'node:fs'
 import {createServer} from 'node:http'
 import {zipSync,strToU8} from 'fflate'
 import { sidebar } from './sidebar-preview.mjs'
+import { activity } from './activity-preview.mjs'
+import { workspace } from './workspace-preview.mjs'
 function pdf(){
   const stream='BT /F1 12 Tf 25 65 Td (Tide-PDF) Tj ET'
   const objs=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Count 1 /Kids [3 0 R] >>','<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`]
@@ -19,7 +21,7 @@ const samples={
   '数据.xlsx':zipSync({'xl/sharedStrings.xml':strToU8('<sst><si><t>名称</t></si></sst>'),'xl/worksheets/sheet1.xml':strToU8('<sheet><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>22</v></c></row></sheet>')}),
   '参考.pdf':pdf(), '示意图.png':readFileSync('src-tauri/icons/icon.png')
 }
-function init(fixtures,sidebar){
+function init(fixtures,sidebar,workspace,activity){
   const listeners={},state={active:null,projects:[{name:'Example',path:'D:/Example',access:'read-only'}],cwd:'D:/Example',agent:'codex',modes:{},tools:[{id:'codex',path:'test',cli:'test',chat:'desktop'},{id:'dsh',path:'dsh-desktop',cli:null,chat:'dsh-desktop'}],preferences:{},catalogs:{},library:{flows:[],roles:[]},chats:[]}
   const expect=(value,desc)=>{if(!value)throw Error(desc)}
   const wait=async predicate=>{for(let i=0;i<300;i++){if(predicate())return;await new Promise(r=>setTimeout(r,50))}throw Error(document.querySelector('.toast')?.textContent||'timeout')}
@@ -27,7 +29,17 @@ function init(fixtures,sidebar){
   const report=text=>{status.textContent=text;document.title=text;document.body.append(status)}
   let sent,copied,exported,contextChange,lastAction
   Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{copied=text}}})
-  window.__TAURI__={event:{listen:async(name,fn)=>{listeners[name]=fn;return ()=>{}}},core:{invoke:async(name,{action,text})=>{
+  window.__TAURI__={event:{listen:async(name,fn)=>{listeners[name]=fn;return ()=>{}}},core:{invoke:async(name,{action,text,project,relative})=>{
+    if(name==='preview_change')return {before:'body {\n  color: red;\n}',after:'body {\n  color: green;\n}'}
+    if(name==='browse_project'){
+      expect(project===state.cwd,'wrong workspace')
+      const file=(name,folder=false,modified=1000000000000)=>({name,folder,modified,size:357})
+      if(!relative)return {kind:'directory',entries:[file('说明.md',false,1700000000000),file('设计文档',true)],limited:false}
+      if(relative==='设计文档')return {kind:'directory',entries:[file('示意图.png'),file('首页 页面.html'),file('缺失文件.txt')],limited:false}
+      if(relative==='设计文档/示意图.png')return {kind:'image',data:'data:image/png;base64,'+fixtures['示意图.png']}
+      if(relative==='设计文档/首页 页面.html')return {kind:'text',data:'<h1>首页预览</h1>',clipped:false}
+      throw Error('文件不存在')
+    }
     if(name==='export_text'){exported=text;return true}
     lastAction=action
     if(action.type==='mode'){
@@ -48,6 +60,11 @@ function init(fixtures,sidebar){
   window.addEventListener('load',async()=>{
     try {
       await wait(()=>document.querySelector('.composer textarea'))
+      if(location.hash==='#activity'){await activity({state,update:payload=>listeners.state({payload}),wait,expect,last:()=>lastAction,report});return}
+      if(['#workspace','#files','#search'].includes(location.hash)){
+        await workspace({state,update:payload=>listeners.state({payload}),wait,expect,last:()=>lastAction,report})
+        return
+      }
       if(['#sidebar','#preview','#picker'].includes(location.hash)){
         await sidebar({state,update:payload=>listeners.state({payload}),wait,expect,last:()=>lastAction,report})
         return
@@ -138,7 +155,7 @@ function init(fixtures,sidebar){
   })
 }
 const fixtures=Object.fromEntries(Object.entries(samples).map(([k,v])=>[k,Buffer.from(v).toString('base64')]))
-const js=`(${init})(${JSON.stringify(fixtures)},${sidebar});`
+const js=`(${init})(${JSON.stringify(fixtures)},${sidebar},${workspace},${activity});`
 const allowed=new Map(readdirSync('dist/assets').map(f=>['/assets/'+f,readFileSync('dist/assets/'+f)]))
 allowed.set('/fixture.js',js);allowed.set('/',readFileSync('dist/index.html','utf8').replace('<head>','<head><script src="/fixture.js"></script>'))
 const server=createServer((req,res)=>{

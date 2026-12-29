@@ -1,4 +1,4 @@
-import type {Bridge, State, Message} from '../shared/model'
+import type {Bridge, State, Message, FileView, Preview, ViewerInfo, ViewerStatus} from '../shared/model'
 
 declare global {
   interface Window {
@@ -7,11 +7,18 @@ declare global {
       event: {listen: <T>(event:string, fn:(event:{payload: T})=>void) => Promise<()=>void>}
     }
     tideChat?:string
+    tideNotice?:string
+    tideViewer?:ViewerInfo
     tide: Bridge
   }
 }
 const {event,core}=window.__TAURI__
 window.tide={
+  viewer:request=>core.invoke('open_viewer',{request}),
+  viewerRead:()=>core.invoke<FileView>('viewer_read'),
+  viewerControl:action=>core.invoke<ViewerStatus>('viewer_control',{action}),
+  previewChange:(project,key,index)=>core.invoke<Preview>("preview_change",{project,key,index}),
+  browse:(project,relative)=>core.invoke<FileView>('browse_project',{project,relative}),
   exportText:(text,code)=>core.invoke<boolean>('export_text',{text,code}),
   act: action=>core.invoke('act',{action}),
   attachment:id=>core.invoke<string>('attachment',{id}),
@@ -20,6 +27,7 @@ window.tide={
     let current:State|undefined
     let maximized=false
     const listeners=Promise.all([
+      event.listen("notice-open",()=>window.dispatchEvent(new Event("tide-open"))),
       ...(window.tideChat?[event.listen<boolean>('chat-maximized',({payload})=>{
         maximized=payload
         if(current){current={...current,maximized};cb(current)}

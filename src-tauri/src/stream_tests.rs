@@ -397,3 +397,19 @@ stream_max_retries = 0
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn usage_counts_only_current_turn_even_with_duplicate_totals() {
+    for resumed in [true, false] {
+        let mut s = Stream {
+            resumed,
+            ..Default::default()
+        };
+        s.turn.session = Some("chat".into());
+        for total in [110, 110, 120] {
+            s.event("thread/tokenUsage/updated",&json!({"threadId":"chat","tokenUsage":{"last":{"totalTokens":10},"total":{"totalTokens":total}}})).unwrap();
+        }
+        assert_eq!(s.turn.progress.usage, Some(if resumed { 20 } else { 120 }));
+        assert_eq!(s.turn.progress.tokens, Some(10));
+    }
+}

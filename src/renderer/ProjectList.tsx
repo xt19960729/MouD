@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
-import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderOpen, FolderPlus, FolderMinus, PanelsTopLeft, PencilLine, SquarePen, Trash2, Workflow } from 'lucide-react'
+import { ChevronDown, ChevronRight, Ellipsis, Folder, FolderOpen, FolderPlus, FolderMinus, PanelsTopLeft, PencilLine, Pin, PinOff, SquarePen, Trash2, Workflow } from 'lucide-react'
 import type { Action, Chat, Project, State } from '../shared/model'
 import { needsReview } from './RunTrace'
 
@@ -71,8 +71,10 @@ export function ProjectList({state,studio,act,open,edit,selectProject,removeProj
         const collapsed=folded[key]??!selected
         const items=groups.get(key)??[]
         const reviewing=(chat:Chat)=>needsReview(chat.messages.at(-1))
-        const recent=collapsed?[]:items.filter((chat,i)=>i<recentLimit||chat.id===active||runs[chat.id]||reviewing(chat))
-        const hidden=items.length-recent.length
+        const pins=collapsed?[]:items.filter(chat=>chat.pinned)
+        const others=collapsed?[]:items.filter(chat=>!chat.pinned)
+        const recent=others.filter((chat,i)=>i<recentLimit||chat.id===active||runs[chat.id]||reviewing(chat))
+        const hidden=others.length-recent.length
         const projectMenu=menu?.kind==='project'&&menu.id===key
         const choose=()=>{
           if(selected&&collapsed)fold(prev=>({...prev,[key]:false}))
@@ -96,17 +98,19 @@ export function ProjectList({state,studio,act,open,edit,selectProject,removeProj
           </div>
           {!collapsed && <div className="project-chats">
             {!items.length && <div className="project-no-chats">暂无对话</div>}
-            {(all[key]?items:recent).map(chat=>{
+            {[...pins,...(all[key]?others:recent)].map(chat=>{
               const chosen=!studio&&chat.id===active
               return <div key={chat.id} className={'row'+(chosen?' current':'')}>
                 <button className="chat" aria-current={chosen?'page':undefined} title={chat.title+' · '+when(chat.updated)+' · '+chat.cwd} onClick={()=>open(chat.id)}>
-                  {runs[chat.id]?<i className="pulse" title="运行中"/>:chat.workflow&&<Workflow/>}
+                  {chat.pinned&&<Pin className="pin-mark" aria-label="已置顶"/>}
+                  {runs[chat.id]?<i className="pulse" title="运行中"/>:!chat.pinned&&chat.workflow&&<Workflow/>}
                   <span>{chat.title}</span>{reviewing(chat)?<time className="gate-badge">待确认</time>:<time>{when(chat.updated)}</time>}
                 </button>
                 <button className="more" aria-label="对话选项" aria-expanded={menu?.kind==='chat'&&menu.id===chat.id}
                   onClick={e=>toggleMenu(e,'chat',chat.id)}><Ellipsis/></button>
                 {menu?.kind==='chat'&&menu.id===chat.id && <div className="options pop" style={menu.position}>
                   <button onClick={()=>act({type:'popout',id:chat.id})}><PanelsTopLeft/>独立窗口打开</button>
+                  <button onClick={()=>act({type:'pin',id:chat.id,pinned:!chat.pinned})}>{chat.pinned?<><PinOff/>取消置顶</>:<><Pin/>置顶对话</>}</button>
                   <button onClick={()=>edit(chat,'rename')}><PencilLine/>重命名</button>
                   <button onClick={()=>edit(chat,'delete')} disabled={!!runs[chat.id]}><Trash2/>删除对话</button>
                 </div>}

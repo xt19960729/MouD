@@ -6,7 +6,7 @@ import { operations, kinds } from './ControlFields'
 import { levels } from './Graph'
 import { label } from './ModelPicker'
 
-type Props = { flow:Snapshot; reply:Message; id:string; message:number; busy:boolean; act:(a:Action)=>Promise<boolean> }
+type Props = { jump?:{node?:number}; flow:Snapshot; reply:Message; id:string; message:number; busy:boolean; act:(a:Action)=>Promise<boolean> }
 export function needsReview(m?:Message){
   return !!m && !m.pending && !m.error && m.nodes.some(n=>n.status==='review')
 }
@@ -165,6 +165,12 @@ export function RunTrace(props:Props){
   const key=reply.nodes.map(n=>n.status==='review'?'1':'0').join('')+!!reply.pending
   const paused=needsReview(reply)
   useEffect(()=>setWriting(false),[key])
+  useLayoutEffect(()=>{
+    const node=props.jump?.node
+    if(!writing&&node!=null&&reply.nodes[node]){
+      expand(true);pick({key,i:node})
+    }
+  },[props.jump])
   const visible=expanded??!!(reply.pending||reply.error||paused)
   const preferred=reply.nodes.findIndex(n=>n.status===(paused?'review':reply.error?'failed':'running'))
   const selected=focus?.key===key?focus.i:preferred>=0?preferred:Math.max(0,flow.stages.findIndex(s=>!flow.stages.some(t=>t.inputs.includes(s.id))))
