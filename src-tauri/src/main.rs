@@ -2,15 +2,18 @@
 mod agents;
 mod attachments;
 mod catalog;
+mod codex_runtime;
+mod dsh;
+mod storage;
 mod store;
 mod stream;
 mod workflow;
-use agents::{Agent, Turn};
+use agents::{Access, Agent, Mode, Turn};
 use catalog::{Catalog, Selection};
 use serde::Deserialize;
 use std::{
-    fs,
     io::{BufRead, BufReader, Write},
+    path::PathBuf,
     sync::Mutex,
     thread,
 };
@@ -24,6 +27,10 @@ type Model = Mutex<Desktop>;
 enum Action {
     State,
     Studio,
+    Context {
+        id: String,
+        mode: workflow::ContextMode,
+    },
     Role {
         role: Role,
     },
@@ -35,23 +42,63 @@ enum Action {
         id: String,
     },
 
+    Decide {
+        id: String,
+        turn: u64,
+        node: String,
+        decision: workflow::Decision,
+        text: Option<String>,
+    },
+    Fork {
+        id: String,
+        message: usize,
+        node: String,
+        instruction: String,
+    },
     Retry {
         id: String,
     },
     Scan,
+    Mode {
+        agent: Agent,
+        mode: Mode,
+    },
     Select {
         id: Option<String>,
         agent: Agent,
         selection: Selection,
     },
+    Switch {
+        id: String,
+        agent: Agent,
+    },
     Minimize,
     Maximize,
     Close,
-    Stop,
+    Stop {
+        id: String,
+    },
     Pick,
+    Access {
+        id: Option<String>,
+        path: PathBuf,
+        access: Access,
+    },
+    Project {
+        path: PathBuf,
+    },
+    #[serde(rename = "remove_project")]
+    RemoveProject {
+        path: PathBuf,
+        purge: bool,
+        expected: usize,
+    },
     New {
         flow: Option<String>,
         agent: Agent,
+    },
+    Popout {
+        id: String,
     },
     Open {
         id: String,
@@ -64,6 +111,10 @@ enum Action {
         title: String,
     },
     Send {
+        source: Option<Mode>,
+        context: Option<workflow::ContextMode>,
+        path: PathBuf,
+        access: Access,
         flow: Option<String>,
         id: Option<String>,
         agent: Agent,
@@ -81,10 +132,25 @@ fn publish(app: &AppHandle, state: &Desktop) {
 
 fn refresh(app: &AppHandle, desk: &mut Desktop) {
     desk.catalogs.clear();
-    load_catalogs(app, desk, desk.studio_opened || desk.data.flow.is_some());
+    reload_catalogs(app, desk);
+}
+fn reload_catalogs(app: &AppHandle, desk: &mut Desktop) {
+    let all = desk.studio_opened || desk.data.flow.is_some();
+    desk.catalogs.retain(|agent, catalog| {
+        catalog.refreshing = true;
+        (all || *agent == desk.data.agent)
+            && desk
+                .tools
+                .iter()
+                .any(|t| t.id == *agent && t.path.is_some())
+    });
+    load_catalogs(app, desk, all);
 }
 fn load_catalogs(app: &AppHandle, desk: &mut Desktop, all: bool) {
     desk.revision += 1;
+    if desk.data.cwd.as_os_str().is_empty() {
+        return;
+    }
     let revision = desk.revision;
     for tool in desk
         .tools
@@ -92,7 +158,7 @@ fn load_catalogs(app: &AppHandle, desk: &mut Desktop, all: bool) {
         .filter(|t| {
             t.path.is_some()
                 && (all || t.id == desk.data.agent)
-                && !desk.catalogs.contains_key(&t.id)
+                && desk.catalogs.get(&t.id).is_none_or(|c| c.refreshing)
         })
         .cloned()
     {
@@ -103,6 +169,7 @@ fn load_catalogs(app: &AppHandle, desk: &mut Desktop, all: bool) {
             let state = handle.state::<Model>();
             let mut desk = state.lock().unwrap();
             if desk.revision == revision {
+                let catalog = catalog.refreshed(desk.catalogs.get(&tool.id));
                 desk.catalogs.insert(tool.id, catalog);
                 publish(&handle, &desk);
             }
@@ -111,14 +178,14 @@ fn load_catalogs(app: &AppHandle, desk: &mut Desktop, all: bool) {
 }
 
 // Send only the active reply while streaming. Full state is published on start and completion.
-fn show_turn(app: &AppHandle, desk: &mut Desktop, turn: &Turn) {
+fn show_turn(app: &AppHandle, desk: &mut Desktop, id: &str, turn: &Turn) {
     let changed_session =
-        turn.session.is_some() && desk.running_chat().unwrap().session != turn.session;
+        turn.session.is_some() && desk.running_chat(id).unwrap().session != turn.session;
     if !turn.status.is_empty() {
-        desk.status = turn.status.into()
+        desk.runs.get_mut(id).unwrap().status = turn.status.into()
     }
-    let status = desk.status.clone();
-    let c = desk.running_chat().unwrap();
+    let status = desk.runs[id].status.clone();
+    let c = desk.running_chat(id).unwrap();
     if changed_session {
         c.session.clone_from(&turn.session);
     }
@@ -133,29 +200,111 @@ fn show_turn(app: &AppHandle, desk: &mut Desktop, turn: &Turn) {
         desk.save()
     }
 }
-fn codex(app: AppHandle, child: std::process::Child, req: stream::Request, generation: u64) {
-    let state = app.state::<Model>();
-    let pid = child.id();
-    let result = stream::run(child, req, |turn| {
-        let mut desk = state.lock().unwrap();
-        if desk.pid != Some(pid) || desk.generation != generation {
-            return false;
-        }
-        show_turn(&app, &mut desk, turn);
-        true
-    });
-    let mut desk = state.lock().unwrap();
-    if desk.pid == Some(pid) && desk.generation == generation {
-        desk.finish(result.err());
-        publish(&app, &desk);
-    }
-}
-
 fn dispatch(app: &AppHandle, jobs: Vec<Job>) {
     for job in jobs {
         let handle = app.clone();
-        thread::spawn(move || run(handle, job));
+        if matches!(job.agent, Agent::Dsh | Agent::Codex) {
+            thread::spawn(move || run_streaming(handle, job));
+        } else {
+            thread::spawn(move || run(handle, job));
+        }
     }
+}
+fn run_streaming(app: AppHandle, job: Job) {
+    let Job {
+        agent,
+        child,
+        cwd,
+        access,
+        session,
+        selection,
+        input,
+        images,
+        index,
+        generation,
+        chat_id,
+        ..
+    } = job;
+    let id = chat_id.as_str();
+    let pid = child.id();
+    let state = app.state::<Model>();
+    let update = |turn: &Turn| {
+        let mut desk = state.lock().unwrap();
+        if !desk.current(id, generation, index, pid) {
+            return false;
+        }
+        if let Some(i) = index {
+            let changed_status = !turn.status.is_empty() && desk.runs[id].status != turn.status;
+            if changed_status {
+                desk.runs.get_mut(id).unwrap().status = turn.status.into();
+            }
+            let status = desk.runs[id].status.clone();
+            let chat = desk.running_chat(id).unwrap();
+            let message = chat.messages.len() - 1;
+            let reply = &mut chat.messages[message];
+            let node = &mut reply.nodes[i];
+            let usage_changed = if let Some(delivery) = node.deliveries.last_mut() {
+                let changed = delivery.tokens != turn.reported_tokens;
+                delivery.tokens = turn.reported_tokens;
+                changed
+            } else {
+                false
+            };
+            if changed_status || usage_changed || node.text != turn.text {
+                node.text.clone_from(&turn.text);
+                let _ = app.emit("reply", (id, message, &*reply, status));
+            }
+        } else {
+            show_turn(&app, &mut desk, id, turn);
+        }
+        true
+    };
+    let result = if agent == Agent::Codex {
+        stream::run(
+            child,
+            stream::Request {
+                cwd,
+                access,
+                session,
+                settings: selection,
+                text: input,
+                images,
+            },
+            update,
+        )
+    } else {
+        dsh::run(
+            child,
+            &cwd,
+            access,
+            session.as_deref(),
+            &selection,
+            &input,
+            &images,
+            update,
+        )
+        .and_then(|turn| {
+            if turn.complete && !turn.text.trim().is_empty() {
+                Ok(())
+            } else {
+                Err(turn.error.unwrap_or_else(|| "DSH 未返回完整答复。".into()))
+            }
+        })
+    };
+    let mut desk = state.lock().unwrap();
+    if !desk.current(id, generation, index, pid) {
+        return;
+    }
+    let error = result.err();
+    let next = if let Some(i) = index {
+        desk.complete_node(id, i, error)
+    } else {
+        desk.finish(id, error);
+        vec![]
+    };
+    publish(&app, &desk);
+    drop(desk);
+    dispatch(&app, next);
 }
 fn run(app: AppHandle, job: Job) {
     let Job {
@@ -164,14 +313,11 @@ fn run(app: AppHandle, job: Job) {
         input,
         index,
         generation,
+        chat_id,
+        ..
     } = job;
-    let current = |desk: &Desktop, pid: u32| {
-        desk.generation == generation
-            && match index {
-                Some(i) => desk.branches.get(&i) == Some(&pid),
-                None => desk.pid == Some(pid),
-            }
-    };
+    let id = chat_id.as_str();
+    let current = |desk: &Desktop, pid: u32| desk.current(id, generation, index, pid);
     let pid = child.id();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -195,15 +341,18 @@ fn run(app: AppHandle, job: Job) {
             break;
         }
         if let Some(i) = index {
-            let chat = desk.running_chat().unwrap();
-            let n = &mut chat.messages.last_mut().unwrap().nodes[i];
+            let status = desk.runs[id].status.clone();
+            let chat = desk.running_chat(id).unwrap();
+            let index = chat.messages.len() - 1;
+            let reply = &mut chat.messages[index];
+            let n = &mut reply.nodes[i];
             if n.text != turn.text {
                 n.text.clone_from(&turn.text);
-                publish(&app, &desk);
+                let _ = app.emit("reply", (id, index, &*reply, status));
             }
             continue;
         }
-        show_turn(&app, &mut desk, &turn);
+        show_turn(&app, &mut desk, id, &turn);
     }
     let ok = child.wait().is_ok_and(|s| s.success());
     let stderr = errors.join().unwrap_or_default();
@@ -224,9 +373,9 @@ fn run(app: AppHandle, job: Job) {
         }))
     };
     let next = if let Some(i) = index {
-        desk.complete_node(i, error)
+        desk.complete_node(id, i, error)
     } else {
-        desk.finish(error);
+        desk.finish(id, error);
         vec![]
     };
     publish(&app, &desk);
@@ -238,9 +387,54 @@ fn run(app: AppHandle, job: Job) {
 async fn attachment(app: AppHandle, id: String) -> Result<String, String> {
     app.state::<Model>().lock().unwrap().read_attachment(&id)
 }
+fn window_cwd(window: &WebviewWindow, app: &AppHandle) -> Result<PathBuf, String> {
+    Ok({
+        let state = app.state::<Model>();
+        let desk = state.lock().unwrap();
+        if let Some(id) = window.label().strip_prefix("chat-") {
+            desk.data
+                .chats
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or("对话已删除。")?
+                .cwd
+                .clone()
+        } else {
+            desk.data.cwd.clone()
+        }
+    })
+}
+
+// This is an explicit user export, not an agent tool. Only the native dialog
+// can supply the destination; never accept a model-suggested filesystem path.
+#[tauri::command]
+async fn export_text(
+    window: WebviewWindow,
+    app: AppHandle,
+    text: String,
+    code: bool,
+) -> Result<bool, String> {
+    let cwd = window_cwd(&window, &app)?;
+    let mut dialog = rfd::FileDialog::new()
+        .set_parent(&window)
+        .set_title(if code { "另存代码" } else { "另存回复" })
+        .set_file_name(if code { "代码.txt" } else { "回复.md" });
+    if cwd.is_dir() {
+        dialog = dialog.set_directory(&cwd);
+    }
+    let Some(path) = dialog.save_file() else {
+        return Ok(false);
+    };
+    std::fs::write(path, text).map_err(|e| format!("保存失败，请选择可写文件夹：{e}"))?;
+    Ok(true)
+}
+
 #[tauri::command]
 async fn references(window: WebviewWindow, app: AppHandle) -> Result<Vec<String>, String> {
-    let cwd = app.state::<Model>().lock().unwrap().data.cwd.clone();
+    let cwd = window_cwd(&window, &app)?;
+    if cwd.as_os_str().is_empty() {
+        return Err("请先添加项目文件夹。".into());
+    }
     let dir = cwd.canonicalize().map_err(|_| "工作目录不存在。")?;
     let paths = rfd::FileDialog::new()
         .set_title("引用项目文件（只插入相对路径）")
@@ -262,7 +456,55 @@ async fn references(window: WebviewWindow, app: AppHandle) -> Result<Vec<String>
 #[tauri::command]
 async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<(), String> {
     let state = app.state::<Model>();
+    let pinned = window.label().strip_prefix("chat-");
+    if let Some(target) = pinned {
+        match &action {
+            Action::State | Action::Maximize | Action::Minimize | Action::Close => (),
+            Action::Send { id: Some(id), .. }
+            | Action::Access { id: Some(id), .. }
+            | Action::Decide { id, .. }
+            | Action::Retry { id }
+            | Action::Stop { id }
+                if id == target =>
+            {
+                ()
+            }
+            _ => return Err("请在主窗口完成此操作。".into()),
+        }
+    }
     match action {
+        Action::Popout { id } => {
+            let title = state
+                .lock()
+                .unwrap()
+                .data
+                .chats
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or("对话不存在。")?
+                .title
+                .clone();
+            let label = format!("chat-{id}");
+            if let Some(existing) = app.get_webview_window(&label) {
+                let _ = existing.unminimize();
+                return existing.set_focus().map_err(|e| e.to_string());
+            }
+            tauri::WebviewWindowBuilder::new(
+                &app,
+                label,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title(format!("{title} · Tide"))
+            .data_directory(app.state::<storage::Storage>().webview.clone())
+            .inner_size(840., 760.)
+            .min_inner_size(580., 500.)
+            .decorations(false)
+            .disable_drag_drop_handler()
+            .initialization_script(format!("window.tideChat={};", serde_json::json!(id)))
+            .build()
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         Action::Minimize => return window.minimize().map_err(|e| e.to_string()),
         Action::Maximize => {
             if window.is_maximized().unwrap_or(false) {
@@ -276,12 +518,13 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
         Action::Close => return window.close().map_err(|e| e.to_string()),
         Action::Pick => {
             let dir = state.lock().unwrap().data.cwd.clone();
-            let folder = rfd::FileDialog::new()
-                .set_title("选择工作目录")
-                .set_directory(dir)
-                .set_parent(&window)
-                .pick_folder();
-            if let Some(path) = folder {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("添加项目文件夹")
+                .set_parent(&window);
+            if dir.is_dir() {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.pick_folder() {
                 let mut desk = state.lock().unwrap();
                 desk.choose_dir(&path);
                 refresh(&app, &mut desk);
@@ -290,15 +533,102 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             }
             return Ok(());
         }
+        Action::Project { ref path } => {
+            let path = dunce::canonicalize(path).map_err(|_| "项目文件夹不存在，请重新添加。")?;
+            if !path.is_dir() {
+                return Err("所选项目路径不是文件夹。".into());
+            }
+            let selected = path.to_string_lossy().to_lowercase();
+            let mut desk = state.lock().unwrap();
+            if !desk.data.projects.iter().any(|project| {
+                dunce::canonicalize(&project.path)
+                    .unwrap_or_else(|_| project.path.clone())
+                    .to_string_lossy()
+                    .to_lowercase()
+                    == selected
+            }) {
+                return Err("项目已从列表移除，请重新添加文件夹。".into());
+            }
+            let changed = desk.data.cwd != path;
+            desk.data.cwd = path;
+            desk.data.active = None;
+            desk.data.flow = None;
+            desk.save();
+            if changed {
+                refresh(&app, &mut desk);
+            }
+            publish(&app, &desk);
+            return Ok(());
+        }
         _ => {}
     }
+    // Resolve a detached window's model in its own directory, outside the state lock.
+    let local_catalog = if let (Some(id), Action::Send { flow: None, .. }) = (pinned, &action) {
+        let (tool, cwd) = {
+            let desk = state.lock().unwrap();
+            desk.available(Some(id))?;
+            let c = desk
+                .data
+                .chats
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or("对话不存在。")?;
+            (
+                desk.tools
+                    .iter()
+                    .find(|t| t.id == c.agent)
+                    .ok_or("未检测到智能体")?
+                    .clone(),
+                c.cwd.clone(),
+            )
+        };
+        Some((Catalog::load(&tool, &cwd), tool.path))
+    } else {
+        None
+    };
     let mut desk = state.lock().unwrap();
+    if let Action::Decide { id, .. } | Action::Retry { id } | Action::Fork { id, .. } = &action {
+        if pinned.or(desk.data.active.as_deref()) != Some(id.as_str()) {
+            return Err("对话已切换。".into());
+        }
+    }
     let previous = (desk.data.agent, desk.data.cwd.clone());
     match action {
         Action::State => {
             if desk.revision == 0 {
                 refresh(&app, &mut desk);
             }
+        }
+        Action::RemoveProject {
+            path,
+            purge,
+            expected,
+        } => {
+            desk.remove_project(&path, purge, expected)?;
+        }
+        Action::Access { id, path, access } => {
+            let cwd = match pinned {
+                Some(target) => {
+                    &desk
+                        .data
+                        .chats
+                        .iter()
+                        .find(|c| c.id == target)
+                        .ok_or("对话已删除。")?
+                        .cwd
+                }
+                None => &desk.data.cwd,
+            };
+            if pinned.or(desk.data.active.as_deref()) != id.as_deref() || cwd != &path {
+                return Err("项目已切换，请重新选择权限。".into());
+            }
+            desk.set_access(&path, access)?;
+        }
+        Action::Context { id, mode } => {
+            if desk.data.active.as_deref() != Some(id.as_str()) {
+                return Err("对话已切换，请重新选择。".into());
+            }
+            desk.set_context(&id, mode)?;
         }
         Action::Studio => {
             if !desk.studio_opened {
@@ -321,12 +651,30 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             }
             desk.save();
         }
+        Action::Decide {
+            id,
+            turn,
+            node,
+            decision,
+            text,
+        } => dispatch(&app, desk.decide(&id, turn, &node, decision, text)?),
+        Action::Fork {
+            id,
+            message,
+            node,
+            instruction,
+        } => dispatch(&app, desk.fork_node(&id, message, &node, instruction)?),
         Action::Retry { id } => {
             dispatch(&app, desk.retry(&id)?);
         }
         Action::Scan => {
-            desk.tools = agents::discover();
-            refresh(&app, &mut desk);
+            desk.rescan();
+            reload_catalogs(&app, &mut desk);
+        }
+        Action::Mode { agent, mode } => {
+            desk.set_mode(agent, mode)?;
+            let all = desk.studio_opened || desk.data.flow.is_some();
+            load_catalogs(&app, &mut desk, all);
         }
         Action::Select {
             id,
@@ -336,7 +684,7 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             if id != desk.data.active || agent != desk.data.agent {
                 return Err("对话已切换，请重新选择。".into());
             }
-            if id.is_some() && id == desk.running {
+            if id.as_ref().is_some_and(|id| desk.runs.contains_key(id)) {
                 return Err("请等待当前回复完成。".into());
             }
             desk.catalogs
@@ -346,7 +694,17 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             desk.select(selection);
             desk.save();
         }
-        Action::Stop => desk.stop(),
+        Action::Switch { id, agent } => {
+            if desk.data.active.as_deref() != Some(id.as_str()) {
+                return Err("对话已切换，请重新选择。".into());
+            }
+            if desk.runs.contains_key(&id) {
+                return Err("请等待当前回复完成。".into());
+            }
+            desk.switch_agent(&id, agent)?;
+            desk.save();
+        }
+        Action::Stop { id } => desk.stop(&id),
         Action::New { agent, flow } => {
             if let Some(id) = &flow {
                 if !desk.data.library.flows.iter().any(|f| f.id == *id) {
@@ -380,7 +738,7 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             }
         }
         Action::Delete { id } => {
-            if desk.running.as_ref() == Some(&id) {
+            if desk.runs.contains_key(&id) {
                 return Err("请先停止生成。".into());
             }
             let removed = desk
@@ -401,6 +759,10 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             }
         }
         Action::Send {
+            source,
+            context,
+            path,
+            access,
             files,
             retry,
             id,
@@ -408,14 +770,23 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             text,
             flow,
         } => {
-            if desk.running.is_some() {
-                return Err("请等待当前对话完成。".into());
-            }
+            desk.available(id.as_deref())?;
             let d = &desk.data;
-            if d.active != id || d.agent != agent {
+            let current = d.chats.iter().find(|c| Some(&c.id) == id.as_ref());
+            if pinned.or(d.active.as_deref()) != id.as_deref()
+                || (id.is_some() && current.is_none())
+                || current.map_or(d.agent, |c| c.agent) != agent
+            {
                 return Err("对话已切换，请重新发送。".into());
             }
-            let batch = desk.prepare(files, retry)?;
+            let cwd = current.map_or_else(|| d.cwd.clone(), |c| c.cwd.clone());
+            if path != cwd {
+                return Err("项目已切换，请确认当前项目后再发送。".into());
+            }
+            if desk.access_for(&cwd)? != access {
+                return Err("工作区权限已变化，请确认后重新发送。".into());
+            }
+            let batch = desk.prepare_for(id.as_deref(), files, retry)?;
             let text = if text.trim().is_empty() && !batch.files.is_empty() {
                 "请分析所附文件并概括主要内容。".into()
             } else {
@@ -424,35 +795,31 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
             if text.is_empty() || text.chars().count() > 50000 {
                 return Err("请输入 1 至 50000 个字符。".into());
             }
-            if !d.cwd.is_dir() {
+            if !cwd.is_dir() {
                 return Err("工作目录不存在，请重新选择。".into());
             }
-            let expected = d
-                .chats
-                .iter()
-                .find(|c| Some(&c.id) == id.as_ref())
-                .and_then(|c| c.workflow.as_ref())
-                .map(|f| &f.id)
-                .or(d.flow.as_ref());
+            let expected = match current {
+                Some(c) => c.workflow.as_ref().map(|f| &f.id),
+                None => d.flow.as_ref(),
+            };
             if expected != flow.as_ref() {
                 return Err("编排已切换，请重新发送。".into());
             }
             if let Some(flow) = flow {
-                dispatch(&app, desk.launch_with(&flow, &text, batch)?);
+                dispatch(&app, desk.launch_context(id, &flow, &text, batch, context)?);
                 publish(&app, &desk);
                 return Ok(());
             }
-            let session = if let Some(id) = id {
-                let c = d.chats.iter().find(|c| c.id == id).ok_or("对话不存在")?;
-
+            let session = if let Some(c) = current {
                 if c.session.is_none()
+                    && !c.handoff
                     && c.messages
                         .iter()
                         .any(|m| m.role == "assistant" && m.error.is_none())
                 {
                     return Err("该智能体未返回可恢复的会话 ID，请新建对话。".into());
                 }
-                c.session.as_deref()
+                c.session.clone()
             } else {
                 None
             };
@@ -461,49 +828,60 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
                 .iter()
                 .find(|t| t.id == agent)
                 .ok_or("未检测到智能体")?;
-            let choice = desk.selection();
-            let settings = match desk.catalogs.get(&agent) {
+            if tool.path.is_none() {
+                return Err("当前入口不可用，请在设置里选择自动或重新检测。".into());
+            }
+            if tool.source() != source
+                || local_catalog
+                    .as_ref()
+                    .is_some_and(|(_, path)| *path != tool.path)
+            {
+                return Err("接入方式已变化，请确认后重新发送。".into());
+            }
+            let choice = current
+                .map(|c| c.selection.clone())
+                .unwrap_or_else(|| desk.selection());
+            let catalog = local_catalog
+                .as_ref()
+                .map(|(catalog, _)| catalog)
+                .or_else(|| desk.catalogs.get(&agent));
+            let settings = match catalog {
                 Some(catalog) => catalog.resolve(agent, &choice)?,
                 None if choice == Selection::default() && session.is_none() => choice,
                 None => return Err("正在读取模型，请稍候。".into()),
             };
-            attachments::supported(&batch.files, agent, &settings, desk.catalogs.get(&agent))?;
+            attachments::supported(&batch.files, agent, &settings, catalog)?;
+            let incoming = match current.filter(|c| c.handoff) {
+                Some(chat) => store::handoff_prompt(&chat.messages, &text),
+                None => text.clone(),
+            };
             let payload =
-                attachments::Payload::load(&desk.attachment_dir(), &batch.files, text.clone())?;
-            if agent == Agent::Codex {
-                let req = stream::Request {
-                    cwd: d.cwd.clone(),
-                    session: session.map(str::to_owned),
-                    settings,
-                    images: payload.images_as_data()?,
-                    text: payload.text,
-                };
-                let child = tool
-                    .command(&d.cwd)?
-                    .arg("app-server")
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("无法启动 Codex：{e}"))?;
-                desk.begin_with(Some(child.id()), &text, batch.commit());
-                desk.save();
-                publish(&app, &desk);
-                let generation = desk.generation;
-                let handle = app.clone();
-                thread::spawn(move || codex(handle, child, req, generation));
-                return Ok(());
-            }
+                attachments::Payload::load(&desk.attachment_dir(), &batch.files, incoming)?;
             let input = payload.cli_input(agent)?;
-            let child = tool.start_with(&d.cwd, session, &settings, &payload.images)?;
-            desk.begin_with(Some(child.id()), &text, batch.commit());
+            let images = if matches!(agent, Agent::Dsh | Agent::Codex) {
+                payload.images_as_data()?
+            } else {
+                vec![]
+            };
+            let child =
+                tool.start_chat(&cwd, session.as_deref(), &settings, &payload.images, access)?;
+            let chat_id = desk.begin_for(id, Some(child.id()), &text, batch.commit());
             desk.save();
             dispatch(
                 &app,
                 vec![Job {
                     child,
                     agent,
+                    cwd: cwd.clone(),
+                    access,
+                    session,
+                    selection: settings,
                     input,
+                    images,
                     index: None,
                     generation: desk.generation,
+                    chat_id,
+                    delivery: Default::default(),
                 }],
             );
         }
@@ -519,34 +897,83 @@ async fn act(action: Action, window: WebviewWindow, app: AppHandle) -> Result<()
 fn main() {
     let result = tauri::Builder::default()
         .setup(|app| {
-            let dir = app.path().app_local_data_dir()?;
-            fs::create_dir_all(&dir)?;
-            let lock = fs::File::create(dir.join("tide.lock"))?;
-            lock.try_lock()
-                .map_err(|_| "Tide 已在运行，请切换到已打开的窗口。")?;
-            app.manage(lock);
-            let exe = std::env::current_exe()?;
-            let mut cwd = exe.parent().unwrap().to_path_buf();
-            if cwd.ends_with("release") {
-                cwd.pop();
+            let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let dir = app.path().app_local_data_dir().map_err(|error| {
+                    std::io::Error::other(format!("无法确定 Tide 数据目录：{error}"))
+                })?;
+                let storage = storage::Storage::open(&dir, &app.config().identifier)
+                    .map_err(|e| std::io::Error::other(format!("无法准备 Tide 本机数据：{e}")))?;
+                let exe = std::env::current_exe()?;
+                let mut cwd = exe.parent().unwrap().to_path_buf();
+                if cwd.ends_with("release") {
+                    cwd.pop();
+                }
+                if cwd.ends_with("target") {
+                    cwd.pop();
+                    cwd.pop();
+                }
+                let mut desktop = Desktop::load(storage.file.clone(), cwd).map_err(|error| {
+                    std::io::Error::other(format!(
+                        "无法读取 Tide 对话数据 {}：{error}",
+                        storage.file.display()
+                    ))
+                })?;
+                desktop.restricted = storage.restricted;
+                desktop.warning = storage.warning.clone();
+                let webview = storage.webview.clone();
+                app.manage(storage);
+                app.manage(Mutex::new(desktop));
+                let window = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|window| window.label == "main")
+                    .ok_or(tauri::Error::WindowNotFound)?;
+                tauri::WebviewWindowBuilder::from_config(app, window)
+                    .and_then(|builder| builder.data_directory(webview.clone()).build())
+                    .map_err(|error| {
+                        std::io::Error::other(format!(
+                            "无法创建 Tide 窗口（WebView2 目录 {}）：{error}",
+                            webview.display()
+                        ))
+                    })?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                rfd::MessageDialog::new()
+                    .set_title("Tide")
+                    .set_description(format!("Tide 启动失败：{error}"))
+                    .show();
+                app.handle().exit(1);
             }
-            if cwd.ends_with("target") {
-                cwd.pop();
-                cwd.pop();
-            }
-            app.manage(Mutex::new(Desktop::load(
-                dir.join("conversations.json"),
-                cwd,
-            )?));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![act, references, attachment])
+        .invoke_handler(tauri::generate_handler![
+            act,
+            references,
+            attachment,
+            export_text
+        ])
         .on_window_event(|window, event| {
             let Some(state) = window.try_state::<Model>() else {
                 return;
             };
+            if window.label() != "main" {
+                if matches!(event, tauri::WindowEvent::Resized(_)) {
+                    let _ = window.emit_to(
+                        window.label(),
+                        "chat-maximized",
+                        window.is_maximized().unwrap_or(false),
+                    );
+                }
+                return;
+            }
             match event {
-                tauri::WindowEvent::CloseRequested { .. } => state.lock().unwrap().stop(),
+                tauri::WindowEvent::Destroyed => {
+                    window.app_handle().exit(0);
+                }
+                tauri::WindowEvent::CloseRequested { .. } => state.lock().unwrap().stop_all(),
                 tauri::WindowEvent::Resized(_) => {
                     let max = window.is_maximized().unwrap_or(false);
                     let mut desk = state.lock().unwrap();

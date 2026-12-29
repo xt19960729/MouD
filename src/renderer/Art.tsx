@@ -6,6 +6,8 @@ export function AgentIcon({ agent, size=20 }: { agent: Agent; size?: number }) {
     {agent === 'codex' ? <g stroke="currentColor" strokeWidth="2.05" strokeLinejoin="round">
       {Array.from({length:6}, (_,i) => <path key={i} transform={`rotate(${i*60},16,16)`}
         d="M12 18.31V9.08A6.88 6.88 0 0 1 25.1 6.16M12 9.08l8-4.62" />)}
+    </g> : agent === 'dsh' ? <g stroke="currentColor" strokeWidth="2" strokeLinejoin="round">
+      <path d="M6 5h9a11 11 0 0 1 0 22H6z"/><path d="M13 10h2a6 6 0 0 1 0 12h-2z"/>
     </g> : agent === 'claude' ? <g stroke="#E88D66" strokeWidth="3.45" strokeLinecap="round">
       {Array.from({length:12}, (_,i) => <path key={i} transform={`rotate(${i*30+12},16,16)`} d={`M16 16L${i%2?15.6:16.5} ${i%3?3:2}`} />)}
     </g> : <>

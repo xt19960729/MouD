@@ -6,6 +6,7 @@ use std::{
 };
 fn request() -> Request {
     Request {
+        access: Access::ReadOnly,
         cwd: std::env::temp_dir(),
         session: None,
         settings: Selection {
@@ -24,6 +25,33 @@ fn events() -> Vec<Value> {
         json!({"method":"item/agentMessage/delta","params":{"threadId":"chat","turnId":"q","itemId":"msg","delta":"A"}}),
     ]
 }
+#[test]
+fn workspace_sandbox_is_explicit_on_start_resume_and_revocation() {
+    let mut req = request();
+    req.access = Access::WorkspaceWrite;
+    for session in [None, Some("chat".to_owned())] {
+        req.session = session;
+        assert_eq!(req.thread_request()["params"]["sandbox"], "workspace-write");
+        let params = &req.start("chat")["params"];
+        assert_eq!(params["cwd"], json!(req.cwd));
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(
+            params["sandboxPolicy"],
+            json!({
+                "type":"workspaceWrite","writableRoots":[req.cwd],"networkAccess":false,
+                "excludeTmpdirEnvVar":true,"excludeSlashTmp":true
+            })
+        );
+    }
+    req.access = Access::ReadOnly;
+    assert_eq!(req.thread_request()["method"], "thread/resume");
+    assert_eq!(req.thread_request()["params"]["sandbox"], "read-only");
+    assert_eq!(
+        req.start("chat")["params"]["sandboxPolicy"],
+        json!({"type":"readOnly","networkAccess":false})
+    );
+}
+
 #[test]
 fn early_delta_then_authoritative_completion() {
     let (tx, rx) = mpsc::channel();
@@ -149,8 +177,31 @@ fn claude_deltas_and_final_block_are_not_duplicated() {
 #[ignore = "Needs a local Codex CLI; the provider is an isolated loopback fixture"]
 fn local_codex_stream_resume() {
     let tools = agents::discover();
-    let tool = tools.iter().find(|t| t.id == Agent::Codex).unwrap();
+    let mut tool = tools.into_iter().find(|t| t.id == Agent::Codex).unwrap();
+    let external = std::env::var_os("TIDE_TEST_WORKSPACE").map(PathBuf::from);
+    if let Some(project) = &external {
+        crate::store::check_write(project).unwrap();
+        assert!(
+            !crate::storage::low_integrity().unwrap(),
+            "This integration test requires the normal installation context"
+        );
+    }
+    if crate::storage::low_integrity().unwrap() {
+        let rejected = tool.start_chat(
+            &std::env::temp_dir(),
+            None,
+            &request().settings,
+            &[],
+            Access::WorkspaceWrite,
+        );
+        assert!(rejected.unwrap_err().contains("低完整性"));
+        eprintln!(
+            "Restricted host: testing read-only streaming. Run the write check from a normal installation."
+        );
+    }
+    let stem = format!("tide-check-{}", uuid::Uuid::new_v4());
     let mut server = Command::new("node")
+        .env("TIDE_TEST_NAME", &stem)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../tests/mock-provider.mjs"
@@ -180,12 +231,18 @@ name = "Tide local fixture"
 base_url = "http://127.0.0.1:{port}/v1"
 wire_api = "responses"
 requires_openai_auth = false
+experimental_bearer_token = "tide-local-fixture-token"
 request_max_retries = 0
 stream_max_retries = 0
 "#
         ),
     )
     .unwrap();
+    let isolated = root.join("isolated-home");
+    tool.codex_runtime = Some(crate::codex_runtime::Isolated {
+        source: home.clone(),
+        home: isolated.clone(),
+    });
     use crate::attachments::{Batch, Payload, Upload};
     use base64::prelude::*;
     let mut session = None;
@@ -206,24 +263,53 @@ stream_max_retries = 0
     )
     .unwrap();
     let payload = Payload::load(&root, &batch.files, "local test".into()).unwrap();
+    let project = external.unwrap_or_else(|| {
+        let dir = root.join("project");
+        fs::create_dir(&dir).unwrap();
+        dir
+    });
     for i in 1..=2 {
-        let mut cmd = tool.command(&root).unwrap();
-        cmd.env("CODEX_HOME", &home)
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
-            .env_remove("OPENAI_BASE_URL")
-            .env("NO_PROXY", "localhost,127.0.0.1")
-            .stderr(Stdio::null());
-        let child = cmd.arg("app-server").spawn().unwrap();
+        agents::fixture_mode(&mut tool, i - 1);
+        let output = project.join(format!("{stem}-{i}.txt"));
+        assert!(!output.try_exists().unwrap());
+        let cmd = tool.command(&project).unwrap();
+        assert!(
+            !cmd.get_args()
+                .any(|arg| arg.to_string_lossy().contains("tide-local-fixture-token"))
+        );
         let mut req = request();
         if i == 1 {
             req.images = payload.images_as_data().unwrap();
             req.text = payload.text.clone();
         }
+        req.settings.model = Some("gpt-5.5".into());
+        req.access = if i == 1 && !crate::storage::low_integrity().unwrap() {
+            Access::WorkspaceWrite
+        } else {
+            Access::ReadOnly
+        };
+        let writable = req.access == Access::WorkspaceWrite;
         req.session = session.clone();
-        req.cwd = root.clone();
+        req.cwd = project.clone();
+        let child = tool
+            .start_chat(
+                &project,
+                req.session.as_deref(),
+                &req.settings,
+                &payload.images,
+                req.access,
+            )
+            .unwrap();
         let mut seen = vec![];
+        let mut write_done = false;
+        let mut reported = None;
         run(child, req, |t| {
+            reported = t.reported_tokens;
+            for e in &t.progress.events {
+                if e.title == "写入文件" {
+                    write_done |= e.state == "done";
+                }
+            }
             if let Some(id) = &t.session {
                 if let Some(old) = &session {
                     assert_eq!(old, id)
@@ -235,26 +321,70 @@ stream_max_retries = 0
         })
         .unwrap();
         assert!(session.is_some());
+        assert!(reported.is_some_and(|n| n >= 15), "{reported:?}");
         assert!(seen.contains(&("收到".into(), false)), "{seen:?}");
         assert_eq!(seen.last(), Some(&(format!("收到第{i}轮。"), true)));
+        if writable {
+            assert_eq!(
+                fs::read_to_string(&output).unwrap().trim(),
+                "tide-fixture-file"
+            );
+            fs::remove_file(&output).unwrap();
+            assert!(!output.try_exists().unwrap());
+            assert!(write_done);
+            eprintln!("Codex workspace write, read-back and removal verified.");
+        } else {
+            assert!(!write_done);
+            assert!(!output.try_exists().unwrap());
+        }
     }
-    let mut cmd = tool
-        .with_inputs(&root, None, &request().settings, &payload.images)
+    let child = tool
+        .start_chat(
+            &root,
+            None,
+            &request().settings,
+            &payload.images,
+            Access::ReadOnly,
+        )
         .unwrap();
-    cmd.env("CODEX_HOME", &home)
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("CODEX_API_KEY")
-        .env_remove("OPENAI_BASE_URL")
-        .env("NO_PROXY", "localhost,127.0.0.1");
-    let mut child = cmd.spawn().unwrap();
-    writeln!(child.stdin.take().unwrap(), "{}", payload.text).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("收到第3轮。"));
+    let mut req = request();
+    req.cwd = root.clone();
+    req.images = payload.images_as_data().unwrap();
+    req.text = payload.text.clone();
+    let mut seen = vec![];
+    run(child, req, |turn| {
+        seen.push((turn.text.clone(), turn.complete));
+        true
+    })
+    .unwrap();
+    assert!(seen.contains(&("收到".into(), false)));
+    assert_eq!(seen.last(), Some(&("收到第3轮。".into(), true)));
+    // Workspace-write can make the CLI persist project trust metadata.
+    // It must not copy the provider configuration, credential or user state.
+    if let Ok(config) = fs::read_to_string(isolated.join("config.toml")) {
+        let config: toml::Table = toml::from_str(&config).unwrap();
+        assert!(config.keys().all(|key| key == "projects"));
+    }
+    assert!(!isolated.join("auth.json").exists());
+    assert_eq!(fs::read_dir(home).unwrap().count(), 1);
+    fn verify_no_test_key(dir: &std::path::Path) {
+        for item in fs::read_dir(dir).unwrap() {
+            let item = item.unwrap();
+            let ty = item.file_type().unwrap();
+            if ty.is_dir() {
+                verify_no_test_key(&item.path());
+            } else if ty.is_file() {
+                let marker = b"tide-local-fixture-token";
+                let bytes = fs::read(item.path()).unwrap();
+                assert!(
+                    !bytes.windows(marker.len()).any(|window| window == marker),
+                    "test key persisted in {:?}",
+                    item.path()
+                );
+            }
+        }
+    }
+    verify_no_test_key(&isolated);
     drop(batch);
     drop(server.stdin.take());
     server.wait().unwrap();

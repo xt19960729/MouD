@@ -1,7 +1,7 @@
 {
   "name": "tide-desktop",
   "productName": "Tide",
-  "version": "0.6.0",
+  "version": "0.8.18",
   "description": "本机智能体对话工作台",
   "private": true,
   "scripts": {

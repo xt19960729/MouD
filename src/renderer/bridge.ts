@@ -6,25 +6,32 @@ declare global {
       core: {invoke: <T=void>(name:string, args?:unknown) => Promise<T>}
       event: {listen: <T>(event:string, fn:(event:{payload: T})=>void) => Promise<()=>void>}
     }
+    tideChat?:string
     tide: Bridge
   }
 }
 const {event,core}=window.__TAURI__
 window.tide={
+  exportText:(text,code)=>core.invoke<boolean>('export_text',{text,code}),
   act: action=>core.invoke('act',{action}),
   attachment:id=>core.invoke<string>('attachment',{id}),
   references:()=>core.invoke<string[]>('references'),
   subscribe(cb){
     let current:State|undefined
+    let maximized=false
     const listeners=Promise.all([
-      event.listen<State>('state',({payload})=>{current=payload;cb(current)}),
+      ...(window.tideChat?[event.listen<boolean>('chat-maximized',({payload})=>{
+        maximized=payload
+        if(current){current={...current,maximized};cb(current)}
+      })]:[]),
+      event.listen<State>('state',({payload})=>{current=window.tideChat?{...payload,maximized}:payload;cb(current)}),
       event.listen<[string,number,Message,string]>('reply',({payload:[id,index,reply,status]})=>{
-        if(!current||current.running!==id)return
+        if(!current?.runs?.[id])return
         const chat=current.chats.find(c=>c.id===id)
         const last=chat?.messages[index]
         if(!chat||!last?.pending||last.progress.started!==reply.progress.started)return
         const messages=chat.messages.slice();messages[index]=reply
-        current={...current,status,chats:current.chats.map(c=>c===chat?{...chat,messages}:c)}
+        current={...current,runs:{...current.runs,[id]:{status}},chats:current.chats.map(c=>c===chat?{...chat,messages}:c)}
         cb(current)
       })
     ])

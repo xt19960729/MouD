@@ -1,6 +1,6 @@
 //! Ordinary Codex chats use one stdio app-server per turn. Only public, typed events cross the UI boundary.
 use crate::{
-    agents::{self, Turn},
+    agents::{self, Access, Turn},
     catalog::Selection,
 };
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,7 @@ impl Progress {
 }
 
 pub struct Request {
+    pub access: Access,
     pub cwd: PathBuf,
     pub session: Option<String>,
     pub settings: Selection,
@@ -81,7 +82,7 @@ pub struct Request {
 }
 impl Request {
     fn thread_request(&self) -> Value {
-        let mut params = json!({"cwd":self.cwd,"approvalPolicy":"never","sandbox":"read-only","model":self.settings.model});
+        let mut params = json!({"cwd":self.cwd,"approvalPolicy":"never","sandbox":self.access.mode(),"model":self.settings.model});
         let method = if let Some(id) = &self.session {
             params["threadId"] = json!(id);
             params["excludeTurns"] = json!(true);
@@ -96,8 +97,13 @@ impl Request {
         for (mime, data) in &self.images {
             input.push(json!({"type":"image","url":format!("data:{mime};base64,{data}")}));
         }
-        json!({"id":3,"method":"turn/start","params":{"threadId":id,"input":input,
-            "model":self.settings.model,"effort":self.settings.effort,"approvalPolicy":"never","sandboxPolicy":{"type":"readOnly","networkAccess":false}}})
+        let policy = match self.access {
+            Access::ReadOnly => json!({"type":"readOnly","networkAccess":false}),
+            Access::WorkspaceWrite => json!({"type":"workspaceWrite","writableRoots":[self.cwd],
+               "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}),
+        };
+        json!({"id":3,"method":"turn/start","params":{"threadId":id,"input":input,"cwd":self.cwd,
+            "model":self.settings.model,"effort":self.settings.effort,"approvalPolicy":"never","sandboxPolicy":policy}})
     }
 }
 fn string(v: &Value) -> &str {
@@ -130,6 +136,16 @@ fn tool_info(item: &Value) -> Option<(&'static str, String)> {
                 info.push_str(&format!(" · {:.1} 秒", ms as f64 / 1000.))
             }
             (label, info)
+        }
+        "fileChange" => {
+            let n = item["changes"].as_array().map_or(0, Vec::len);
+            let path = string(&item["changes"][0]["path"]);
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            let mut detail: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
+            if n > 1 {
+                detail.push_str(&format!(" 等 {n} 个文件"));
+            }
+            ("写入文件", detail)
         }
         "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
             ("调用工具", short(&item["tool"]))
@@ -282,6 +298,9 @@ impl Stream {
             "thread/tokenUsage/updated" => {
                 let usage = &p["tokenUsage"];
                 self.turn.progress.tokens = usage["last"]["totalTokens"].as_u64();
+                if let Some(total) = usage["total"]["totalTokens"].as_u64().filter(|n| *n > 0) {
+                    self.turn.reported_tokens = Some(total);
+                }
                 self.turn.progress.context = usage["modelContextWindow"].as_u64();
             }
             "error" => {
@@ -357,9 +376,14 @@ fn exchange(
                 if dirty {
                     update(&stream.turn);
                 }
-                return Err(
-                    "Codex 连接已关闭，未收到完整回复。请确认 CLI 支持 app-server。".into(),
-                );
+                return Err(match waiting {
+                    1 => "Codex 在初始化时退出，请检查运行目录写入权限及提供方配置。",
+                    2 if req.session.is_some() => {
+                        "Codex 未能恢复会话，请确认原会话在当前数据目录中可用。"
+                    }
+                    _ => "Codex 连接已关闭，未收到完整回复。请检查本机运行时和网络。",
+                }
+                .into());
             }
         };
         if let Some(method) = v["method"].as_str() {
@@ -367,7 +391,7 @@ fn exchange(
                 // Refuse server-initiated approvals and interactive requests, never silently grant access.
                 write(
                     &mut out,
-                    json!({"id":v["id"],"error":{"code":-32601,"message":"Unavailable in read-only chat"}}),
+                    json!({"id":v["id"],"error":{"code":-32601,"message":"Tide does not approve elevated access"}}),
                 )?;
                 continue;
             }
@@ -420,6 +444,18 @@ fn exchange(
                         .ok_or("未收到 Codex 会话 ID。")?;
                     if req.session.as_deref().is_some_and(|s| s != id) {
                         return Err("Codex 返回了不同的会话。".into());
+                    }
+                    let expected = match req.access {
+                        Access::ReadOnly => "readOnly",
+                        Access::WorkspaceWrite => "workspaceWrite",
+                    };
+                    if result["sandbox"]["type"]
+                        .as_str()
+                        .is_some_and(|mode| mode != expected)
+                    {
+                        return Err(
+                            "Codex 未使用所选工作区权限，已停止发送。请检查本机沙箱设置。".into(),
+                        );
                     }
                     stream.turn.session = Some(id.into());
                     stream.turn.status = "正在提交问题…";

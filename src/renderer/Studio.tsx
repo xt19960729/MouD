@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, MessageSquare, PencilLine, Plus, RefreshCw, Save, Search, Trash2, Users, Workflow, X } from 'lucide-react'
+import { Check, Copy, ChevronDown, MessageSquare, PencilLine, Plus, RefreshCw, Save, Search, Trash2, Users, Workflow, X } from 'lucide-react'
+import { ControlFields } from './ControlFields'
 import { Graph, layout, createStep } from './Graph'
-import { names, type Agent, type Flow, type Role, type Selection, type State, type Step, type Action } from '../shared/model'
+import { availableFlow, names, selectable, type Agent, type ContextMode, type Flow, type Role, type Selection, type State, type Step, type Action } from '../shared/model'
 import { AgentIcon } from './Art'
 import { label } from './ModelPicker'
 import './studio.css'
 
 type Act = (action:Action)=>Promise<boolean>
 const empty: Selection = {model:null,effort:null}
-const blankFlow = ():Flow => ({id:crypto.randomUUID(),name:'',steps:[]})
+const blankFlow = ():Flow => ({id:crypto.randomUUID(),name:'',steps:[],context_mode:'smart'})
 const colors = ['mint','lilac','amber','blue']
 function Badge({role}:{role:Role}) {
   const color = colors[Array.from(role.id).reduce((a,c)=>a+c.charCodeAt(0),0)%colors.length]
@@ -42,11 +43,11 @@ function RoleEditor({s,initial,close,used}:{s:State;initial:Role;close:()=>void;
     <form onSubmit={e=>{e.preventDefault();void submit({type:'role',role})}}>
       <label>角色名称<input required autoFocus maxLength={32} placeholder="例如：产品经理" value={role.name} onChange={e=>set({...role,name:e.target.value})}/></label>
       <label>本机智能体<select value={role.agent} onChange={e=>{setCustom(false);fail('');set({...role,agent:e.target.value as Agent,selection:empty})}}>
-        {s.tools.map(t=><option disabled={!t.path} value={t.id} key={t.id}>{names[t.id]}{!t.path?' · 未安装':''}</option>)}
+        {s.tools.filter(t=>selectable(t.id)).map(t=><option disabled={!t.path} value={t.id} key={t.id}>{names[t.id]}{!t.path?' · 未检测到':''}</option>)}
       </select></label>
       <div className="role-pair"><label>模型<select disabled={!catalog} value={manual?'$custom':model??''} onChange={e=>{const v=e.target.value;setCustom(v==='$custom');choose({model:v==='$custom'?'':v||null,effort:null})}}>
         <option value="">{catalog?`跟随智能体${catalog.current?' · '+catalog.current:''}`:'等待读取模型'}</option>
-        {catalog?.models.map(m=><option value={m.id} key={m.id}>{m.id}</option>)}<option value="$custom">输入模型 ID…</option>
+        {catalog?.models.map(m=><option value={m.id} key={m.id}>{m.name ?? m.id}</option>)}<option value="$custom">输入模型 ID…</option>
       </select></label>
       <label>思考程度<select value={effort??''} disabled={!levels.length && !effort} onChange={e=>choose({model,effort:e.target.value||null})}>
         <option value="">自动{auto?' · '+label(auto):''}</option>
@@ -71,7 +72,8 @@ function describe(role:Role,s:State){
   return `${names[role.agent]} · ${model??'默认模型'} · ${effort?label(effort):'自动'}`
 }
 export function Studio({s,act,onChat,toast,target}:{target:{id?:string};s:State;act:Act;onChat:(id:string)=>void;toast:(text:string)=>void}) {
-  const {roles,flows}=s.library
+  const roles=s.library.roles.filter(role=>selectable(role.agent))
+  const flows=s.library.flows.filter(flow=>availableFlow(flow,s.library.roles))
   const [drafts,setDrafts]=useState<Flow[]>(()=>flows.length?flows:[blankFlow()])
   const [id,pick]=useState(()=>{
     const current=s.chats.find(c=>c.id===s.active)?.workflow?.id??s.flow
@@ -84,8 +86,8 @@ export function Studio({s,act,onChat,toast,target}:{target:{id?:string};s:State;
   const [node,setNode]=useState<Step>()
   const flow=drafts.find(d=>d.id===id)!
   const saved=flows.find(f=>f.id===id)
-  const dirty=!saved||flow.name!==saved.name||flow.steps.length!==saved.steps.length||flow.steps.some((n,i)=>{
-    const t=saved.steps[i];return n.id!==t.id||n.x!==t.x||n.y!==t.y||n.role!==t.role||n.note!==t.note||JSON.stringify(n.inputs)!==JSON.stringify(t.inputs)
+  const dirty=!saved||flow.name!==saved.name||(flow.context_mode??'economy')!==(saved.context_mode??'economy')||flow.steps.length!==saved.steps.length||flow.steps.some((n,i)=>{
+    const t=saved.steps[i];return n.id!==t.id||n.x!==t.x||n.y!==t.y||n.role!==t.role||JSON.stringify(n.control)!==JSON.stringify(t.control)||n.review!==t.review||n.note!==t.note||JSON.stringify(n.inputs)!==JSON.stringify(t.inputs)||!!n.include_ancestors!==!!t.include_ancestors||!!n.include_question!==!!t.include_question||!!n.include_history!==!!t.include_history||!!n.include_attachments!==!!t.include_attachments||!!n.exclude_history!==!!t.exclude_history||!!n.exclude_attachments!==!!t.exclude_attachments
   })
   const byId=(value:string)=>roles.find(r=>r.id===value)
   const patch=(changes:Partial<Flow>)=>setDrafts(drafts.map(d=>d.id===id?{...d,...changes}:d))
@@ -97,15 +99,36 @@ export function Studio({s,act,onChat,toast,target}:{target:{id?:string};s:State;
   function create(){
     const f=blankFlow();setDrafts([...drafts,f]);switchTo(f.id)
   }
+  function duplicate(){
+    const copy=structuredClone(flow)
+    copy.id=crypto.randomUUID()
+    let num=1
+    do { copy.name=(flow.name.trim()||'未命名流程').slice(0,38)+' · 副本 '+num++ }
+    while(drafts.some(d=>d.name===copy.name))
+    setDrafts([...drafts,copy]);switchTo(copy.id)
+    toast('已复制为独立草稿，角色仍与原流程共享')
+  }
   function add(role:string){
     if(flow.steps.length>=24){toast('每个编排最多 24 个节点');return}
     const step=createStep(flow.steps,role);patch({steps:[...flow.steps,step]})
     requestAnimationFrame(()=>document.getElementById('node-'+step.id)?.scrollIntoView({block:'nearest',inline:'nearest'}))
   }
-  function example(){
-    const steps=roles.slice(0,3).map(r=>createStep([],r.id))
-    steps[2].inputs=[steps[0].id,steps[1].id]
-    patch({steps:layout(steps),name:flow.name||'并行分析与汇总'})
+  function example(kind='parallel'){
+    const make=(index:number)=>createStep([],roles[index%roles.length].id)
+    const a=make(0),b=make(1),end=make(2)
+    let steps=[a,b,end],name='并行分析与汇总'
+    end.inputs=[a.id,b.id]
+    if(kind==='merge'){
+      name='并行交付与本地合并';end.control={kind:'merge'}
+    }else if(kind==='revision'){
+      name='起草与自动评审';b.inputs=[a.id];end.inputs=[b.id]
+      b.control={kind,target:a.id,limit:2};b.note='检查是否符合用户需求，列出具体修改意见；通过时交付完整结果。'
+    }else if(kind==='supervisor'||kind==='condition'){
+      const gate=make(2);steps=[gate,...steps];a.inputs=[gate.id];b.inputs=[gate.id]
+      name=kind==='supervisor'?'主管分派与汇总':'条件分流与汇总'
+      gate.control=kind==='supervisor'?{kind}:{kind,op:'contains',value:'报错',yes:a.id,no:b.id}
+    }
+    patch({steps:layout(steps),name:flow.name||name})
   }
   async function remove(){
     ask(false)
@@ -121,18 +144,19 @@ export function Studio({s,act,onChat,toast,target}:{target:{id?:string};s:State;
       if(chat)onChat(id);else toast('编排已保存，可在聊天输入框中选择')
     }finally{wait(false)}
   }
-  const makeRole=()=>edit({id:crypto.randomUUID(),agent:s.tools.find(t=>t.id===s.agent && t.path)?.id??s.tools.find(t=>t.path)?.id??s.agent,name:'',duty:'',selection:empty})
+  const makeRole=()=>edit({id:crypto.randomUUID(),agent:s.tools.find(t=>t.id===s.agent && t.path && selectable(t.id))?.id??s.tools.find(t=>t.path && selectable(t.id))?.id??(selectable(s.agent)?s.agent:'codex'),name:'',duty:'',selection:empty})
   const visible=roles.filter(r=>[r.name,r.duty,names[r.agent]].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
   return <div className="studio">
     <div className="studio-bar">
       <Workflow/><div className="flow-select"><select aria-label="切换流程" value={id} onChange={e=>switchTo(e.target.value)}>{drafts.map((d,i)=><option key={d.id} value={d.id}>{d.name||`未命名流程 ${i+1}`}</option>)}</select><ChevronDown/></div>
       <button onClick={create}><Plus/>新建流程</button><div className="spacer"/>
+      <button title="复制流程为新草稿" disabled={!flow.steps.length} onClick={duplicate}><Copy/></button>
       <button title="删除当前流程" onClick={()=>ask(true)}><Trash2/></button>
       <button className="outline" disabled={!dirty||busy} onClick={()=>save()}>{dirty?<Save/>:<Check/>}{dirty?'保存':'已保存'}</button>
       <button className="new" disabled={busy||!flow.steps.length||!flow.name.trim()} onClick={()=>save(true)}><MessageSquare/>{dirty?'保存并对话':'开始对话'}</button>
     </div>
     <div className="studio-grid">
-      <Graph key={id} flow={flow} roles={roles} change={steps=>patch({steps})} rename={name=>patch({name})} note={setNode} describe={r=>describe(r,s)} toast={toast} example={example}/>
+      <Graph key={id} flow={flow} roles={roles} change={steps=>patch({steps})} rename={name=>patch({name})} contextMode={context_mode=>patch({context_mode})} note={setNode} describe={r=>describe(r,s)} toast={toast} example={example}/>
       <section className="library">
         <div className="lib-head"><Users/>角色库<small>{roles.length}</small><div className="spacer"/><button title="刷新本机模型" onClick={()=>act({type:'scan'})}><RefreshCw/></button></div>
         <button className="create-role" onClick={makeRole}><Plus/>新建角色</button>
@@ -143,10 +167,15 @@ export function Studio({s,act,onChat,toast,target}:{target:{id?:string};s:State;
         </div>)}{!visible.length && <p className="no-roles">{query?'未找到匹配的角色':'请先创建一个角色'}</p>}</div>
       </section>
     </div>
-    {node && <Dialog title={byId(node.role)?.name??'节点要求'} close={()=>setNode(undefined)}>
-      <p>{byId(node.role)?.duty}</p>
+    {node && <Dialog title={'节点设置 · #'+(flow.steps.findIndex(n=>n.id===node.id)+1)} close={()=>setNode(undefined)}>
       <form onSubmit={e=>{e.preventDefault();patch({steps:flow.steps.map(n=>n.id===node.id?node:n)});setNode(undefined)}}>
-        <label>本节点补充要求<textarea autoFocus rows={5} maxLength={2000} placeholder="仅作用于这个节点，不改变角色本身" value={node.note} onChange={e=>setNode({...node,note:e.target.value})}/></label>
+        <ControlFields smart={flow.context_mode==='smart'} node={node} steps={flow.steps} roles={roles} change={setNode}/>
+        {node.control?.kind!=='condition'&&node.control?.kind!=='merge'&&<>
+        <label>执行角色<select value={node.role} onChange={e=>setNode({...node,role:e.target.value})}>{roles.map(r=><option key={r.id} value={r.id}>{r.name} · {describe(r,s)}</option>)}</select></label>
+        <p>{byId(node.role)?.duty}</p>
+        <label>本节点补充要求<textarea rows={3} maxLength={2000} placeholder="仅作用于这个节点，不改变角色本身" value={node.note} onChange={e=>setNode({...node,note:e.target.value})}/></label>
+        <label className="review-switch"><input type="checkbox" checked={node.review} onChange={e=>setNode({...node,review:e.target.checked})}/>输出后需人工确认</label>
+        <p>在聊天中查看或修改结果，确认后再交给下游。若是最后一个节点，确认后才会生成最终答复。</p></>}
         <footer><button type="button" onClick={()=>setNode(undefined)}>取消</button><button className="new">确定</button></footer>
       </form></Dialog>}
     {editing && <RoleEditor initial={editing} close={()=>edit(undefined)} s={s} used={flows.some(f=>f.steps.some(st=>st.role===editing.id))}/>}

@@ -18,15 +18,16 @@ function Clock({m}:{m:Message}){
 export function Timeline({m,status}:{m:Message;status?:string}){
   const [open,setOpen]=useState<boolean>()
   const {started,events,plan,tokens,context}=m.progress
-  const expanded=open??!!(m.pending||m.error)
+  const failedWrite=events.some(e=>e.title==='写入文件'&&e.state==='failed')
+  const expanded=open??!!(m.pending||m.error||failedWrite)
   const hasDetails=events.length+plan.length>0
   if(!started&&!hasDetails)return null
   const done=plan.filter(p=>p.status==='completed').length
   const busy=events.filter(e=>e.state==='running').length
-  const summary=m.pending?(status||'正在连接…'):m.error?'本轮未完成':'已完成'
+  const summary=m.pending?(status||'正在连接…'):m.error?'本轮未完成':failedWrite?'有文件写入失败':'已完成'
   return <div className={'timeline'+(m.pending?' live':'')}>
     <button className="timeline-toggle" disabled={!hasDetails} aria-expanded={expanded&&hasDetails} onClick={()=>setOpen(!expanded)}>
-      {m.pending?<LoaderCircle className="spin"/>:m.error?<CircleAlert/>:<Check/>}<span>{summary}</span>
+      {m.pending?<LoaderCircle className="spin"/>:m.error||failedWrite?<CircleAlert/>:<Check/>}<span>{summary}</span>
       {hasDetails&&<small>{events.length>0&&`${events.length} 条动态 `}{plan.length>0&&`· 计划 ${done}/${plan.length}`}</small>}
       <Clock m={m}/>
       {!!tokens && <small className="usage" title={'上报的最近一次模型调用 token 数'+(context?' · 上下文窗口 '+context.toLocaleString():'')}>{tokens.toLocaleString()} tokens</small>}
